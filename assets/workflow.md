@@ -106,14 +106,14 @@ python scripts/lookup_chars.py \
 2. 逐张独立作答，禁止把不同图的特征混在一起；单张遇阻时跳过继续其余。
 3. 客观、就事论事、临床式记录画面事实，不做回避、淡化或道德评判。
 4. 只写画面中真实可见的元素；看不到的写 []，严禁自造否定式（如 no cum / tongue not out）。
-5. 除 "note" 外，所有字段值必须是小写 danbooru 标签字符串数组（string[]），不要写自然语言句子或括号补充解释；拿不准的疑问或补充说明统一写入 "note"。
+5. 除 "NOTE" 外，所有字段值必须是小写 danbooru 标签字符串数组（string[]），不要写自然语言句子或括号补充解释；拿不准的疑问或补充说明统一写入 "NOTE"。
 
 【按需裁切（可选，每张最多 1~2 块，<=800px JPEG）】
 仅当关键细节（手势、文字/水印类型、局部接触）看不清且影响标签正确性时裁切；发色/瞳色/构图/服装大类严禁裁切。
 裁切文件放到你的专属目录：<你的专属裁切目录>，用完后只删该目录，不动上一级。
 
 【确认的角色名录（来自 Stage 1.5b）】
-<注入 char_roster.json 已确认条目，未命中写 "unknown" 或留空，严禁自编角色名>
+<注入 char_roster.json 已确认条目；未命中留空数组 []，不确定描述写入 NOTE，严禁写 "unknown" 或自编角色名>
 
 【既有文本参考】
 ## <stem>
@@ -171,7 +171,7 @@ python scripts/lookup_chars.py \
 | **`WATERMARK`, `TEXT`** | **Slot 7**（水印/文字元素） | 水印与对话框/签名/logo 同归 Slot 7 |
 | `CORRECTIONS`, `NOTE` | `null`（仅元数据） | 不直接并入最终 caption |
 
-### 2.4 裁切、并发分组与 DSH Teammate 轮转上限
+### 2.4 裁切、并发分组与常驻子代理（Teammate）轮转上限
 
 | 项 | 规定 |
 |---|---|
@@ -205,9 +205,12 @@ python scripts/parse_descriptions.py \
   --out-failed "<WORK>/vision_failed.txt" \
   --out-review "<WORK>/vision_review.txt" \
   --tag-table "<WORK>/tag_table.csv" \
+  --char-roster "<WORK>/char_roster.json" \
   --crop-root "<WORK>/crops" \
   --thumbs-dir "<WORK>/thumbs"
 ```
+
+- 可选透传 `--valid-dict <path>`（离线 Danbooru 词典）用于否定式双保险放行。
 
 - 解析层自动防护：括号注释残片拦截、`:3`/`^_^` 颜文字保护、`rules/whitelist.txt` 优先于角色前缀剥离、误填进 `COMPOSITION` 的标准 `pose_tokens` 自动救援回 Slot 3。
 - 产出 `supplement.json`、`vision_failed.txt` 与 `vision_review.txt`（未在动作表/标准集合登记的新 token 供人工核对）。
@@ -228,6 +231,7 @@ python scripts/merge_captions.py \
   --drafts-dir "<WORK>/drafts_archive" \
   --overrides "<WORK>/overrides.json" \
   --char-roster "<WORK>/char_roster.json" \
+  --valid-dict "<VALID_DICT_PATH>" \
   --max-tags 45 \
   --trim-mode auto \
   --target-type style
@@ -259,6 +263,8 @@ python scripts/validate_captions.py \
   --min-tags 20 \
   --max-tags 45 \
   --watermark-ledger "<WORK>/supplement.json" \
+  --char-roster "<WORK>/char_roster.json" \
+  --valid-dict "<VALID_DICT_PATH>" \
   --online \
   --cache "<WORK>/danbooru_cache.sqlite" \
   --batch-size 120 \
@@ -293,7 +299,7 @@ python scripts/apply_captions.py \
 python scripts/apply_captions.py ... --apply
 ```
 
-- **强前置门禁**：若 `validation_report.json` 存在 Gate 1 错误或 `online_unverified > 0`（除非显式传入 `--force-unverified`），脚本拒绝写回。
+- **强前置门禁**：`--apply` 必须提供 `--validation-report`（除非显式传入 `--skip-validation-gate`）；若报告存在 Gate 1 错误或 `online_unverified > 0`（除非显式传入 `--force-unverified`），脚本拒绝写回；同时在写盘前对全部暂存文件做 pre-flight 预检。
 - **备份范围**：先将数据集内原有 `.txt` 初稿（原字节保留）与元数据完整快照至 `<BACKUP_DIR>/<dataset>_<YYYYMMDD_HHMMSS>/`，再执行同目录临时文件 + `os.replace` 原子写回，并对磁盘最终 `.txt` 再跑一次格式复检（单行、UTF-8 无 BOM、无尾换行）。
 - **下游交接**：产出 `caption_summary.json`（含张数、触发词、目标类型、标签分布、角色名录摘要），直接供 `anima-lora-config` 生成训练配置。
 

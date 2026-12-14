@@ -23,27 +23,18 @@ except ImportError:
 SLOT_ORDER_DEFAULT = ["1", "2", "3", "4", "5", "6", "7"]
 
 PEOPLE_COUNT_RE = re.compile(r"^(\d+\+?(girl|boy|other)s?|multiple (girls|boys|others))$")
-RELATION_TOKENS = {
+RELATION_TOKENS = frozenset({
     "solo", "solo focus", "hetero", "yuri", "yaoi", "bisexual",
     "group sex", "threesome", "ffm threesome", "mmf threesome", "orgy",
     "faceless male", "faceless female", "male focus", "female focus",
-    "multiple views", "group picture",
-}
-DEFAULT_HAIR_COLORS = {
+    "multiple views", "group picture", "everyone", "couple", "duo", "trio",
+    "no humans",
+})
+DEFAULT_HAIR_COLORS = frozenset({
     "black hair", "blonde hair", "brown hair", "red hair", "blue hair",
     "green hair", "pink hair", "purple hair", "white hair", "grey hair",
-    "orange hair", "aqua hair", "silver hair",
-}
-DEFAULT_MULTI_PERSON_TOKENS = {
-    "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple girls",
-    "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple boys",
-    "hetero", "yuri", "yaoi", "bisexual", "group sex", "threesome",
-    "ffm threesome", "mmf threesome", "orgy", "solo focus",
-}
-DEFAULT_PROTECTED_HEADS = {
-    "ass", "eyes", "sex", "pussy", "cum", "water", "solo", "focus",
-    "hair", "face", "mouth", "day", "night", "sun", "light", "body", "star",
-}
+    "orange hair", "aqua hair",
+})
 DEFAULT_POSE_ORDER = [
     "standing", "sitting", "lying", "on back", "on side", "on stomach", "kneeling",
     "squatting", "crouching", "all fours", "reclining", "floating", "walking",
@@ -57,10 +48,12 @@ DEFAULT_POSE_ORDER = [
     "cowgirl position", "reverse cowgirl position", "missionary", "mating press",
     "doggystyle", "paizuri", "handjob", "fellatio", "masturbation", "fingering",
     "pussy", "penis", "anus", "ass", "cum", "cum in pussy", "cum on breasts",
-    "cumdrip", "pussy juice", "saliva", "sweat", "wet", "after sex",
+    "cumdrip", "pussy juice", "saliva", "after sex",
 ]
 MOUTH_EXCLUSIVE = ("open mouth", "closed mouth")
-MARK_EXCLUSIVE = ("logo", "watermark")
+TWO_SOURCE_MUTUAL_EXCLUSIONS: tuple[tuple[str, str], ...] = (
+    MOUTH_EXCLUSIVE,
+)
 
 
 def _load_json_if_exists(path: Path | None) -> Any:
@@ -92,22 +85,7 @@ def load_tag_table(path: Path | None) -> tuple[dict[str, dict[str, str]], dict[s
 
 def load_char_roster(path: Path | None) -> tuple[dict[str, str], set[str]]:
     """Load char_roster.json -> (raw_or_key -> anima_tag, set of anima character tags)."""
-    mapping: dict[str, str] = {}
-    char_tags: set[str] = set()
-    data = _load_json_if_exists(path)
-    if not isinstance(data, dict):
-        return mapping, char_tags
-    for raw_tag, info in data.items():
-        if isinstance(info, dict):
-            anima = str(info.get("anima_tag") or "").strip()
-        else:
-            anima = str(info).strip()
-        if anima:
-            mapping[raw_tag.lower()] = anima
-            mapping[common.norm_key(raw_tag)] = anima
-            mapping[common.to_danbooru_key(raw_tag)] = anima
-            char_tags.add(anima.lower())
-    return mapping, char_tags
+    return common.load_char_roster(path)
 
 
 def load_supplements(path: Path | None) -> dict[str, dict[str, Any]]:
@@ -136,14 +114,14 @@ def load_supplements(path: Path | None) -> dict[str, dict[str, Any]]:
 
 
 def load_drafts(dataset_dir: Path | None, drafts_dir: Path | None) -> dict[str, str]:
-    """Load draft caption texts indexed by stem."""
+    """Load draft caption texts indexed by stem (fail-fast on duplicate stems)."""
     drafts: dict[str, str] = {}
     if drafts_dir and drafts_dir.is_dir():
-        for txt in sorted(drafts_dir.glob("*.txt")):
+        for txt in common.collect_caption_files(drafts_dir, recursive=True):
             drafts[txt.stem] = txt.read_text(encoding="utf-8-sig", errors="replace")
         return drafts
     if dataset_dir and dataset_dir.is_dir():
-        for img in common.iter_images(dataset_dir, recursive=True):
+        for img in common.collect_dataset_images(dataset_dir, recursive=True):
             sib = img.with_suffix(".txt")
             if sib.exists():
                 drafts[img.stem] = sib.read_text(encoding="utf-8-sig", errors="replace")
@@ -177,46 +155,9 @@ def _extract_source_a_tags(rec: dict[str, Any]) -> list[str]:
     return out
 
 
-def _is_banned(tok: str, rules: dict[str, Any]) -> bool:
-    banned = rules.get("banned", {})
-    banned_all = set(banned.get("banned_all", []))
-    score_res = banned.get("score_year_re", [])
-    low = tok.strip().lower()
-    if low in banned_all or common.to_danbooru_key(low) in banned_all:
-        return True
-    for rx in score_res:
-        if isinstance(rx, str):
-            if re.match(rx, low):
-                return True
-        elif rx.match(low):
-            return True
-    return False
-
-
-def _is_multi_person(tokens: list[str] | set[str], rules: dict[str, Any]) -> bool:
-    tok_set = set(tokens)
-    exemptions = rules.get("slots", {}).get("conflict_exemptions", {})
-    multi_set = set(exemptions.get("multi_person_tokens", DEFAULT_MULTI_PERSON_TOKENS))
-    if tok_set & multi_set:
-        return True
-    if ("1girl" in tok_set and "1boy" in tok_set) or ("1girl" in tok_set and "1other" in tok_set) or (
-        "1boy" in tok_set and "1other" in tok_set
-    ):
-        return True
-    return False
-
-
 def _reconcile_people(slot1: list[str], rules: dict[str, Any]) -> list[str]:
     """Resolve solo vs solo focus contradiction without inventing counts."""
-    tok_set = set(slot1)
-    exemptions = rules.get("slots", {}).get("conflict_exemptions", {})
-    multi_set = set(exemptions.get("multi_person_tokens", DEFAULT_MULTI_PERSON_TOKENS)) - {"solo focus"}
-    has_other = bool(tok_set & multi_set) or (
-        ("1girl" in tok_set and "1boy" in tok_set)
-        or ("1girl" in tok_set and "1other" in tok_set)
-        or ("1boy" in tok_set and "1other" in tok_set)
-    )
-    if has_other:
+    if common.is_multi_person(slot1, rules):
         return [t for t in slot1 if t != "solo"]
     return [t for t in slot1 if t != "solo focus"]
 
@@ -228,10 +169,10 @@ def _apply_parent_folding(
     """Fold implied parents and generic heads when specific variants coexist."""
     all_toks = {t for toks in buckets.values() for t in toks}
     pf = rules.get("parent_fold", {})
+    pre = rules.get("_sets", {})
     parent_to_children = pf.get("parent_to_children", {})
-    generic_drop = set(pf.get("generic_drop_on_modifier", []))
-    # Only block false-positive suffix matches (e.g. 'hair between eyes' -> 'eyes')
-    false_modifier_phrases = {"hair between eyes", "covering eyes", "grabbing another's ass"}
+    generic_drop = pre.get("generic_drop_on_modifier") or set(pf.get("generic_drop_on_modifier", []))
+    false_modifier_phrases = frozenset({"hair between eyes", "covering eyes", "grabbing another's ass"})
 
     to_drop: set[str] = set()
 
@@ -252,11 +193,9 @@ def _apply_parent_folding(
                 to_drop.add(generic)
                 break
 
-    # 3. Mouth / watermark mutual exclusions
+    # 3. Mouth mutual exclusion (when both appear from same authority tier)
     if MOUTH_EXCLUSIVE[0] in all_toks and MOUTH_EXCLUSIVE[1] in all_toks:
         to_drop.add(MOUTH_EXCLUSIVE[1])
-    if MARK_EXCLUSIVE[0] in all_toks and MARK_EXCLUSIVE[1] in all_toks:
-        to_drop.add(MARK_EXCLUSIVE[1])
 
     new_buckets = {
         s: [t for t in toks if t not in to_drop]
@@ -305,8 +244,13 @@ def _sort_slot2(tokens: list[str]) -> list[str]:
     return sorted(tokens, key=key_fn)
 
 
-def _sort_slot3(tokens: list[str]) -> list[str]:
-    order_idx = {t: i for i, t in enumerate(DEFAULT_POSE_ORDER)}
+def _sort_slot3(tokens: list[str], rules: dict[str, Any]) -> list[str]:
+    slots_cfg = rules.get("slots", {})
+    ssot_order = list(slots_cfg.get("pose_tokens", [])) + list(slots_cfg.get("slot3_nsfw_tokens", []))
+    order_seq = ssot_order if ssot_order else DEFAULT_POSE_ORDER
+    order_idx: dict[str, int] = {}
+    for i, t in enumerate(order_seq):
+        order_idx.setdefault(t, i)
     return sorted(tokens, key=lambda t: order_idx.get(t, len(order_idx)))
 
 
@@ -316,7 +260,7 @@ def _sort_and_dedup(
     char_tags: set[str],
 ) -> dict[str, list[str]]:
     slot_order = rules.get("slots", {}).get("slot_order", SLOT_ORDER_DEFAULT)
-    pose_tokens = set(rules.get("slots", {}).get("pose_tokens", []))
+    pose_tokens = rules.get("_sets", {}).get("pose_tokens") or set(rules.get("slots", {}).get("pose_tokens", []))
 
     # Rescue any pose tokens mistakenly placed in slot 6
     if "6" in buckets:
@@ -334,7 +278,7 @@ def _sort_and_dedup(
         elif s == "2":
             toks = _sort_slot2(toks)
         elif s == "3":
-            toks = _sort_slot3(toks)
+            toks = _sort_slot3(toks, rules)
         deduped: list[str] = []
         for t in toks:
             if t not in seen:
@@ -350,25 +294,10 @@ def _has_watermark_evidence(
     per_rec: dict[str, Any] | None,
     rules: dict[str, Any],
 ) -> bool | None:
-    """Return True if evidence exists, False if explicitly absent, None if unknown."""
-    if isinstance(per_rec, dict) and "watermark_present" in per_rec:
-        return bool(per_rec["watermark_present"])
-    if sup_rec is None:
-        return None
-    if "watermark_present" in sup_rec:
-        return bool(sup_rec["watermark_present"])
-    wm_obj = sup_rec.get("watermark")
-    if isinstance(wm_obj, dict) and "present" in wm_obj:
-        return bool(wm_obj["present"])
-    wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", []))
-    slot7 = sup_rec.get("slots", {}).get("7", [])
-    if any(t in wm_tokens for t in slot7):
-        return True
-    # Supplement exists and has no creator watermark token -> watermark not present
-    all_sup_toks = [t for toks in sup_rec.get("slots", {}).values() for t in toks]
-    if any(t in wm_tokens for t in all_sup_toks):
-        return True
-    return False
+    """Return True if creator watermark exists, False if explicitly absent, None if unknown."""
+    if isinstance(per_rec, dict) and ("watermark_present" in per_rec or "has_watermark" in per_rec):
+        return common.extract_watermark_present(per_rec, rules)
+    return common.extract_watermark_present(sup_rec, rules)
 
 
 def _tiered_trim(
@@ -382,8 +311,9 @@ def _tiered_trim(
         return body_tokens, []
 
     slots_cfg = rules.get("slots", {})
+    protected_base = rules.get("_sets", {}).get("protected_tokens") or set(slots_cfg.get("protected_tokens", []))
     protected = (
-        set(slots_cfg.get("protected_tokens", []))
+        set(protected_base)
         | protected_extra
         | {t for t in body_tokens if PEOPLE_COUNT_RE.match(t) or r"\(" in t}
     )
@@ -410,7 +340,6 @@ def _tiered_trim(
         tier_set = set(tier_tokens)
         kept: list[str] = []
         tier_trimmed: list[str] = []
-        # Iterate from right to left so earlier slots/higher priority inside same tier survive first
         for tok in reversed(current):
             if len(current) - len(tier_trimmed) > max_tags and tok in tier_set and tok not in protected:
                 tier_trimmed.append(tok)
@@ -432,70 +361,94 @@ def _process_raw_token(
     strip_prefixes: list[str],
     trigger_low: str,
     target_type: str,
+    valid_dict: set[str] | None = None,
 ) -> tuple[list[tuple[str, str | None]], set[str]]:
-    """Process a single raw token through tag_table + char_roster + normalize_token."""
+    """Process a single raw token through char_roster, tag_table, and normalize_token."""
     low = raw.strip().lower()
     if not low or low == trigger_low:
         return [], set()
 
     found_chars: set[str] = set()
-    # Check tag_table first
-    tt_entry = tag_table.get(low) or tag_table.get(common.norm_key(low))
-    if tt_entry is not None:
-        action = (tt_entry.get("action") or "KEEP").strip().upper()
-        slot_override = (tt_entry.get("slot") or "").strip() or None
-        if action == "DELETE":
-            return [], found_chars
-        if action == "CHARACTER":
-            mapped = char_roster.get(low) or char_roster.get(common.norm_key(low)) or raw.strip()
-            if target_type == "character" and mapped.lower() == trigger_low.lstrip("@"):
-                return [], found_chars
-            found_chars.add(mapped.lower())
-            return [(mapped.lower(), "1")], found_chars
-        if action == "NORMALIZE":
-            target = (tt_entry.get("target") or "").strip()
-            if not target:
-                return [], found_chars
-            if ";" in target:
-                parts = [common.norm_key(p) for p in target.split(";") if p.strip()]
-                return [
-                    (p, None) for p in parts
-                    if p and not _is_banned(p, rules) and not common.is_negative_token(p, rules)
-                ], found_chars
-            normed_tok = common.norm_key(target)
-            if not normed_tok or _is_banned(normed_tok, rules) or common.is_negative_token(normed_tok, rules):
-                return [], found_chars
-            return [(normed_tok, slot_override)], found_chars
-        # KEEP
-        normed_tok = common.norm_key(low)
-        if normed_tok and not _is_banned(normed_tok, rules) and not common.is_negative_token(normed_tok, rules):
-            return [(normed_tok, slot_override)], found_chars
-        return [], found_chars
 
-    # Check char_roster directly
-    if low in char_roster or common.norm_key(low) in char_roster:
-        mapped = char_roster.get(low) or char_roster[common.norm_key(low)]
+    # 1. Explicit DELETE / CHARACTER / NORMALIZE entries in tag_table (KEEP still goes through normalize_token!)
+    handled, tt_items, tt_chars = common.apply_tag_table_entry(
+        raw,
+        tag_table,
+        rules,
+        valid_dict=valid_dict,
+        char_roster=char_roster,
+        trigger_low=trigger_low,
+        target_type=target_type,
+    )
+    found_chars |= tt_chars
+    if handled:
+        return tt_items, found_chars
+    raw_slot_override = tt_items[0][1] if tt_items else None
+
+    # 2. Check char_roster directly
+    nk_low = common.norm_key(low)
+    db_low = common.to_danbooru_key(low)
+    if low in char_roster or nk_low in char_roster or db_low in char_roster:
+        mapped = char_roster.get(low) or char_roster.get(nk_low) or char_roster[db_low]
         if target_type == "character" and mapped.lower() == trigger_low.lstrip("@"):
             return [], found_chars
         found_chars.add(mapped.lower())
         return [(mapped.lower(), "1")], found_chars
 
-    # Check if already an escaped-paren character tag
+    # 3. Preserve already-escaped Danbooru character tags
     if r"\(" in raw:
         found_chars.add(low)
         return [(low, "1")], found_chars
 
-    # Standard normalization pipeline
-    normed = common.normalize_token(raw, rules, strip_char_prefixes=strip_prefixes)
+    # 4. Unified cleaning: ALWAYS run normalize_token() (KEEP entries cannot smuggle CJK/punctuation/prose)
+    normed = common.normalize_token(
+        raw,
+        rules,
+        valid_dict=valid_dict,
+        strip_char_prefixes=strip_prefixes,
+    )
     results: list[tuple[str, str | None]] = []
     for t in normed:
         t_low = t.strip().lower()
         if not t_low or t_low == trigger_low:
             continue
-        if _is_banned(t_low, rules) or common.is_negative_token(t_low, rules):
+        # Re-check tag_table on the cleaned form in case tag_table targets the normalized key
+        handled2, tt_items2, tt_chars2 = common.apply_tag_table_entry(
+            t_low,
+            tag_table,
+            rules,
+            valid_dict=valid_dict,
+            char_roster=char_roster,
+            trigger_low=trigger_low,
+            target_type=target_type,
+        )
+        found_chars |= tt_chars2
+        if handled2:
+            results.extend(tt_items2)
             continue
-        results.append((t_low, None))
+        post_slot_override = tt_items2[0][1] if tt_items2 else raw_slot_override
+
+        if t_low in char_roster or common.to_danbooru_key(t_low) in char_roster:
+            mapped = char_roster.get(t_low) or char_roster[common.to_danbooru_key(t_low)]
+            if target_type == "character" and mapped.lower() == trigger_low.lstrip("@"):
+                continue
+            found_chars.add(mapped.lower())
+            results.append((mapped.lower(), "1"))
+            continue
+
+        if common.is_banned(t_low, rules) or common.is_negative_token(t_low, rules, valid_dict):
+            continue
+        results.append((t_low, post_slot_override))
     return results, found_chars
+
+
+def _mutually_exclusive_with(tok: str, existing: set[str]) -> bool:
+    for a, b in TWO_SOURCE_MUTUAL_EXCLUSIONS:
+        if tok == a and b in existing:
+            return True
+        if tok == b and a in existing:
+            return True
+    return False
 
 
 def merge_single_image(
@@ -515,6 +468,7 @@ def merge_single_image(
     override: dict[str, Any] | None,
     max_tags: int,
     trim_mode: str,
+    valid_dict: set[str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Merge sources for a single image stem -> (caption_line, stats_dict)."""
     trigger_clean = trigger.strip()
@@ -533,13 +487,8 @@ def merge_single_image(
             "over_max": body_count > max_tags,
         }
 
-    strip_prefixes = sorted(
-        {k.split(" (", 1)[0].split("_(", 1)[0].replace("_", " ").strip() for k in char_roster}
-        | {v.split(r"\(", 1)[0].strip() for v in char_tags},
-        key=len,
-        reverse=True,
-    )
-    strip_prefixes = [p for p in strip_prefixes if p]
+    # Safe character-name prefixes (excludes common colors/adjectives); applied ONLY to B and C, never A
+    strip_prefixes = common.extract_char_strip_prefixes(char_roster, char_tags)
 
     buckets: dict[str, list[str]] = {s: [] for s in SLOT_ORDER_DEFAULT}
     img_char_tags: set[str] = set(char_tags)
@@ -553,12 +502,12 @@ def merge_single_image(
 
     # ---- Mode-specific merging ----
     if mode == "three-source":
-        # A baseline
+        # A baseline: authoritative booru tags NEVER undergo character-prefix stripping
         if per_rec:
             for raw in _extract_source_a_tags(per_rec):
                 items, found_c = _process_raw_token(
                     raw, rules, tag_table, char_roster, img_char_tags,
-                    strip_prefixes, trigger_low, target_type,
+                    [], trigger_low, target_type, valid_dict=valid_dict,
                 )
                 img_char_tags |= found_c
                 for tok, sl in items:
@@ -572,7 +521,7 @@ def merge_single_image(
                 for raw in b_slot1:
                     items, found_c = _process_raw_token(
                         raw, rules, tag_table, char_roster, img_char_tags,
-                        strip_prefixes, trigger_low, target_type,
+                        strip_prefixes, trigger_low, target_type, valid_dict=valid_dict,
                     )
                     img_char_tags |= found_c
                     for tok, _ in items:
@@ -584,7 +533,7 @@ def merge_single_image(
                 for raw in b_slots.get(s, []):
                     items, found_c = _process_raw_token(
                         raw, rules, tag_table, char_roster, img_char_tags,
-                        strip_prefixes, trigger_low, target_type,
+                        strip_prefixes, trigger_low, target_type, valid_dict=valid_dict,
                     )
                     img_char_tags |= found_c
                     for tok, sl in items:
@@ -599,7 +548,7 @@ def merge_single_image(
                 for raw in b_slots.get(s, []):
                     items, found_c = _process_raw_token(
                         raw, rules, tag_table, char_roster, img_char_tags,
-                        strip_prefixes, trigger_low, target_type,
+                        strip_prefixes, trigger_low, target_type, valid_dict=valid_dict,
                     )
                     img_char_tags |= found_c
                     for tok, sl in items:
@@ -612,21 +561,32 @@ def merge_single_image(
                 grp for grp, grp_toks in conflict_groups.items()
                 if b_all & set(grp_toks)
             }
+            slot1_people_set = (
+                (rules.get("_sets", {}).get("slot1_people") or set(rules.get("slots", {}).get("slot1_people", [])))
+                | RELATION_TOKENS
+            )
             for raw in _split_caption_tokens(draft_text):
                 items, found_c = _process_raw_token(
                     raw, rules, tag_table, char_roster, img_char_tags,
-                    strip_prefixes, trigger_low, target_type,
+                    strip_prefixes, trigger_low, target_type, valid_dict=valid_dict,
                 )
                 img_char_tags |= found_c
                 for tok, sl in items:
                     if tok in b_all:
                         continue
                     inferred = sl or common.infer_slot(tok, rules, tag_table_slots=tag_table_slots, default_slot="2")
-                    # Never let C overwrite/contradict B's slot 1 people counts
-                    if inferred == "1" and buckets["1"] and (PEOPLE_COUNT_RE.match(tok) or tok in ("solo", "solo focus")):
+                    # Never let C inject any people count or relationship token when B already set Slot 1
+                    # (only confirmed character tags may supplement Slot 1)
+                    is_char = tok in img_char_tags or r"\(" in tok
+                    if buckets["1"] and not is_char and (
+                        inferred == "1" or tok in slot1_people_set or PEOPLE_COUNT_RE.match(tok)
+                    ):
                         continue
                     # Never let C add a conflicting hair_color/eye_color/hair_length if B already set one
                     if any(tok in set(conflict_groups.get(g, [])) for g in b_group_hits):
+                        continue
+                    # Never let C contradict B's explicit mutual-exclusion facts (e.g. open vs closed mouth)
+                    if _mutually_exclusive_with(tok, b_all):
                         continue
                     add_tok(tok, inferred)
 
@@ -637,7 +597,7 @@ def merge_single_image(
                 for raw in b_slots.get(s, []):
                     items, found_c = _process_raw_token(
                         raw, rules, tag_table, char_roster, img_char_tags,
-                        strip_prefixes, trigger_low, target_type,
+                        strip_prefixes, trigger_low, target_type, valid_dict=valid_dict,
                     )
                     img_char_tags |= found_c
                     for tok, sl in items:
@@ -648,8 +608,8 @@ def merge_single_image(
         buckets["1"] = _reconcile_people(buckets["1"], rules)
 
     # Watermark ledger consistency: remove only creator watermark marks when watermark is absent,
-    # NEVER delete real scene-text elements like `speech bubble` / `sound effects` (mikaze #3).
-    wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", []))
+    # preserving visible scene-text elements such as speech bubble / sound effects.
+    wm_tokens = rules.get("_sets", {}).get("watermark_tokens") or set(rules.get("slots", {}).get("watermark_tokens", []))
     wm_evidence = _has_watermark_evidence(sup_rec, per_rec, rules)
     if wm_evidence is False:
         buckets["7"] = [t for t in buckets["7"] if t not in wm_tokens]
@@ -662,7 +622,7 @@ def merge_single_image(
     hair_colors = set(rules.get("slots", {}).get("conflict_groups", {}).get("hair_color", DEFAULT_HAIR_COLORS))
     found_hair_colors = [t for t in all_body if t in hair_colors]
     if (
-        not _is_multi_person(all_body, rules)
+        not common.is_multi_person(all_body, rules)
         and len(set(found_hair_colors)) >= 2
         and "multicolored hair" not in all_body
     ):
@@ -726,7 +686,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--char-roster", type=Path, default=None, help="Optional char_roster.json")
     ap.add_argument("--rules-dir", type=Path, default=None, help="Optional custom rules directory")
     ap.add_argument("--extra-rules", type=Path, default=None, help="Optional extra rules JSON file")
-    ap.add_argument("--max-tags", type=int, default=45, help="Max tags excluding @trigger (default: 45)")
+    ap.add_argument("--valid-dict", type=Path, default=None, help="Optional offline Danbooru dictionary path")
+    ap.add_argument("--max-tags", type=int, default=45, help="Max tags excluding trigger (default: 45)")
     ap.add_argument("--trim-mode", choices=["warn", "auto"], default="warn", help="warn or auto tiered trim")
     ap.add_argument(
         "--target-type",
@@ -740,6 +701,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     rules = common.load_rules(rules_dir=args.rules_dir, extra_rules_path=args.extra_rules)
+    valid_dict = common.load_valid_dict(args.valid_dict)
     tag_table, tag_table_slots = load_tag_table(args.tag_table)
     char_roster, char_tags = load_char_roster(args.char_roster)
     supplements = load_supplements(args.supplement)
@@ -748,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     overrides = _load_json_if_exists(args.overrides) or {}
 
     if args.dataset and args.dataset.is_dir():
-        stems = sorted({p.stem for p in common.iter_images(args.dataset, recursive=True)})
+        stems = sorted(p.stem for p in common.collect_dataset_images(args.dataset, recursive=True))
     else:
         stems = sorted(
             set(supplements.keys()) | set(per_image.keys()) | set(drafts.keys()) | set(overrides.keys())
@@ -775,6 +737,7 @@ def main(argv: list[str] | None = None) -> int:
             override=overrides.get(stem) if isinstance(overrides, dict) else None,
             max_tags=args.max_tags,
             trim_mode=args.trim_mode,
+            valid_dict=valid_dict,
         )
         common.atomic_write_text(args.out_dir / f"{stem}.txt", caption)
         report_images[stem] = stats

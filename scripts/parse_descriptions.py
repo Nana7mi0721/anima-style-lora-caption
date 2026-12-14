@@ -15,11 +15,15 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     IMAGE_EXTS,
+    apply_tag_table_entry,
     atomic_write_json,
     atomic_write_text,
+    collect_dataset_images,
+    extract_char_strip_prefixes,
     infer_slot,
-    iter_images,
+    load_char_roster,
     load_rules,
+    load_valid_dict,
     norm_key,
     normalize_token,
     to_danbooru_key,
@@ -33,6 +37,10 @@ _FIELD_LINE_RE = re.compile(r"^\s*#?\s*([A-Za-z][A-Za-z_/ ]{1,24}?)\s*[:：]\s*(
 _CODE_FENCE_RE = re.compile(r"```(?:json|text|txt)?\s*|\s*```", re.IGNORECASE)
 _KAOMOJI_TOKENS = (":3", "^_^", ">_<", ";_;", "o_o", "0_0", "uwu", "owo", "^q^")
 _COMPACT_PAREN_KEEP = {"(animal)", "(object)", "(symbol)", "(planet)", "(sky)", "(costume)", "(medium)"}
+_CHAR_PLACEHOLDERS = frozenset({"other", "uncertain", "unknown", "none", "n/a", "na", "-"})
+_STRICT_SLOT_FIELDS = frozenset({
+    "POSE", "ACTS", "FLUIDS", "SCENE", "COMPOSITION", "WATERMARK", "TEXT", "LIGHTING",
+})
 
 
 def _load_tag_table(path: Path | None) -> dict[str, dict[str, str]]:
@@ -43,42 +51,18 @@ def _load_tag_table(path: Path | None) -> dict[str, dict[str, str]]:
         for row in csv.DictReader(fh):
             tag = row.get("tag", "").strip()
             if tag:
-                table[norm_key(tag)] = {
+                entry = {
                     "action": row.get("action", "").strip().upper(),
                     "target": row.get("target", "").strip(),
                     "slot": row.get("slot", "").strip(),
                 }
+                table[norm_key(tag)] = entry
+                table[tag.lower()] = entry
     return table
-
-
-def _load_valid_dict(path: Path | None) -> set[str] | None:
-    if path is None or not path.is_file():
-        return None
-    valid: set[str] = set()
-    suffix = path.suffix.lower()
-    if suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            valid.update(to_danbooru_key(k) for k in data)
-        elif isinstance(data, list):
-            valid.update(to_danbooru_key(str(x)) for x in data)
-    elif suffix == ".csv":
-        with path.open("r", encoding="utf-8-sig", newline="") as fh:
-            for row in csv.DictReader(fh):
-                name = row.get("name") or row.get("tag") or ""
-                if name:
-                    valid.add(to_danbooru_key(name))
-    else:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#"):
-                valid.add(to_danbooru_key(s))
-    return valid
 
 
 def _strip_comment_parens(text: str) -> str:
     """Remove parenthetical commentary before comma splitting while keeping escaped/disambig parens."""
-    # Protect escaped parens temporarily
     protected = text.replace(r"\(", "\x00LP\x00").replace(r"\)", "\x00RP\x00")
     out: list[str] = []
     i = 0
@@ -99,16 +83,13 @@ def _strip_comment_parens(text: str) -> str:
                 if inner.lower() in _COMPACT_PAREN_KEEP:
                     out.append(inner)
                 else:
-                    # Strip parenthetical comment like "(with man behind, obscured)"
                     out.append(" ")
                 i = j
                 continue
-            # Unmatched opening paren: drop remainder of comment fragment safely
             break
         out.append(ch)
         i += 1
-    res = "".join(out).replace("\x00LP\x00", r"\(").replace("\x00RP\x00", r"\)")
-    return res
+    return "".join(out).replace("\x00LP\x00", r"\(").replace("\x00RP\x00", r"\)")
 
 
 def _split_legacy_fragments(raw_val: str) -> list[str]:
@@ -143,7 +124,6 @@ def _try_parse_json_payload(raw_text: str) -> dict[str, Any] | None:
                 return obj
         except json.JSONDecodeError:
             pass
-    # Attempt to extract JSON object embedded in text
     start = stripped.find("{")
     end = stripped.rfind("}")
     if start != -1 and end > start:
@@ -181,10 +161,22 @@ def _is_registered(
 ) -> bool:
     if token in tag_table:
         return True
+    pre = rules.get("_sets")
+    if isinstance(pre, dict) and token in pre.get("known_valid_tokens", ()):
+        return True
     if token in rules.get("whitelist", set()) or token in rules.get("neg_keep", set()):
         return True
     slots_cfg = rules.get("slots", {})
-    for key in ("slot1_people", "pose_tokens", "composition_tokens", "watermark_tokens", "scene_text_tokens", "protected_tokens"):
+    for key in (
+        "slot1_people",
+        "pose_tokens",
+        "slot3_nsfw_tokens",
+        "slot4_scene_tokens",
+        "composition_tokens",
+        "watermark_tokens",
+        "scene_text_tokens",
+        "protected_tokens",
+    ):
         if token in slots_cfg.get(key, []):
             return True
     vfix = rules.get("vision_fix", {})
@@ -226,6 +218,11 @@ def _find_desc_file(desc_dir: Path, stem: str) -> Path | None:
     return None
 
 
+def _is_char_placeholder(raw_str: str) -> bool:
+    low = raw_str.strip().lower()
+    return not low or low.startswith("other:") or low in _CHAR_PLACEHOLDERS
+
+
 def parse_single_stem(
     stem: str,
     desc_path: Path | None,
@@ -233,6 +230,8 @@ def parse_single_stem(
     tag_table: dict[str, dict[str, str]],
     valid_dict: set[str] | None,
     thumbs_dir: Path | None = None,
+    strip_char_prefixes: list[str] | None = None,
+    char_roster: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, list[tuple[str, str, str]]]:
     """Parse one stem description into structured slots or return failure reason."""
     if thumbs_dir is not None and not _has_thumb(thumbs_dir, stem):
@@ -244,9 +243,13 @@ def parse_single_stem(
     if not raw_text.strip():
         return None, "subagent_empty", []
 
-    field_to_slot: dict[str, str | None] = rules.get("slots", {}).get("field_to_slot", {})
+    slots_cfg = rules.get("slots", {})
+    pre = rules.get("_sets", {})
+    field_to_slot: dict[str, str | None] = slots_cfg.get("field_to_slot", {})
     known_fields = {k.upper() for k in field_to_slot}
-    pose_tokens = set(rules.get("slots", {}).get("pose_tokens", []))
+    pose_tokens = pre.get("pose_tokens") or set(slots_cfg.get("pose_tokens", []))
+    wm_set = pre.get("watermark_tokens") or set(slots_cfg.get("watermark_tokens", []))
+    st_set = pre.get("scene_text_tokens") or set(slots_cfg.get("scene_text_tokens", []))
     tag_table_slots = {k: v["slot"] for k, v in tag_table.items() if v.get("slot")}
 
     json_obj = _try_parse_json_payload(raw_text)
@@ -296,52 +299,66 @@ def parse_single_stem(
             continue
 
         if field == "CHARACTER":
-            char_raw = ", ".join(str(x).strip() for x in items if str(x).strip())
-            if char_raw and char_raw.lower() not in {"none", "n/a", "na", "-"}:
-                metadata["character"] = char_raw
+            real_chars = [str(x).strip() for x in items if not _is_char_placeholder(str(x))]
+            if real_chars:
+                metadata["character"] = ", ".join(real_chars)
 
         for raw_item in items:
             raw_str = str(raw_item).strip()
-            if field == "CHARACTER" and (
-                raw_str.lower().startswith("other:")
-                or raw_str.lower() in {"other", "uncertain"}
-            ):
+            if field == "CHARACTER" and _is_char_placeholder(raw_str):
                 continue
-            # JSON list items may still contain commentary parens if LLM slipped
             item_clean = _strip_comment_parens(raw_str) if json_obj is not None else raw_str
-            for tok in normalize_token(item_clean, rules, valid_dict=valid_dict):
-                tbl_entry = tag_table.get(tok)
-                if tbl_entry:
-                    if tbl_entry["action"] == "DELETE":
+            # For CHARACTER field, skip character-prefix stripping so character names aren't self-stripped
+            prefixes = None if field == "CHARACTER" else strip_char_prefixes
+            for tok in normalize_token(item_clean, rules, valid_dict=valid_dict, strip_char_prefixes=prefixes):
+                handled, tt_items, _ = apply_tag_table_entry(
+                    tok,
+                    tag_table,
+                    rules,
+                    valid_dict=valid_dict,
+                    char_roster=char_roster,
+                )
+                candidates = tt_items if handled else [(tok, tt_items[0][1] if tt_items else None)]
+
+                for final_tok, slot_override in candidates:
+                    # Field slot takes precedence for structured extraction fields (including SCENE/ACTS/FLUIDS)
+                    # so auto-generated tag_table.csv defaults never downgrade Slot 3/4 back to Slot 2.
+                    target_slot = default_slot
+                    if field == "COMPOSITION" and final_tok in pose_tokens:
+                        target_slot = "3"
+                    elif field not in _STRICT_SLOT_FIELDS:
+                        if slot_override:
+                            target_slot = slot_override
+                        else:
+                            target_slot = infer_slot(
+                                final_tok,
+                                rules,
+                                tag_table_slots=tag_table_slots,
+                                default_slot=default_slot,
+                            )
+
+                    if final_tok in seen_global:
                         continue
-                    if tbl_entry["action"] == "NORMALIZE" and tbl_entry["target"]:
-                        tok = norm_key(tbl_entry["target"])
+                    seen_global.add(final_tok)
+                    slots[target_slot].append(final_tok)
 
-                # Field slot takes precedence for structured extraction, except re-slotting
-                # pose tokens misplaced into COMPOSITION -> slot 3, or explicit tag_table slots.
-                target_slot = default_slot
-                if field == "COMPOSITION" and tok in pose_tokens:
-                    target_slot = "3"
-                elif field not in ("POSE", "COMPOSITION", "WATERMARK", "TEXT", "LIGHTING"):
-                    target_slot = infer_slot(tok, rules, tag_table_slots=tag_table_slots, default_slot=default_slot)
-
-                if tok in seen_global:
-                    continue
-                seen_global.add(tok)
-                slots[target_slot].append(tok)
-
-                if not _is_registered(tok, rules, tag_table, valid_dict):
-                    review_items.append((field, tok, target_slot))
+                    if not _is_registered(final_tok, rules, tag_table, valid_dict):
+                        review_items.append((field, final_tok, target_slot))
 
     if not any(slots.values()):
         return None, "parse_empty", review_items
 
+    slot7 = list(slots.get("7", []))
+    wm_hits = [t for t in slot7 if t in wm_set]
+    st_hits = [t for t in slot7 if t in st_set]
+
     entry: dict[str, Any] = {
         "slots": {k: v for k, v in sorted(slots.items()) if v},
         "watermark": {
-            "present": bool(slots.get("7")),
-            "tokens": list(slots.get("7", [])),
+            "present": bool(wm_hits),
+            "tokens": wm_hits,
         },
+        "scene_text": st_hits,
         "character": metadata.get("character", ""),
         "corrections": metadata.get("corrections", ""),
         "note": metadata.get("note", ""),
@@ -362,15 +379,18 @@ def run_parse_descriptions(
     crop_root: Path | None = None,
     thumbs_dir: Path | None = None,
     valid_dict_path: Path | None = None,
+    char_roster_path: Path | None = None,
 ) -> dict[str, Any]:
     """Parse all descriptions into supplement.json, failed ledger, and review list."""
     rules = load_rules(rules_dir=rules_dir, extra_rules_path=extra_rules)
     tag_table = _load_tag_table(tag_table_path)
-    valid_dict = _load_valid_dict(valid_dict_path)
+    valid_dict = load_valid_dict(valid_dict_path)
+    char_roster, char_tags = load_char_roster(char_roster_path)
+    strip_prefixes = extract_char_strip_prefixes(char_roster, char_tags)
 
     stems: list[str]
     if dataset is not None and dataset.is_dir():
-        stems = sorted({p.stem for p in iter_images(dataset, recursive=True)})
+        stems = sorted(p.stem for p in collect_dataset_images(dataset, recursive=True))
     else:
         stems = sorted(
             {
@@ -394,6 +414,8 @@ def run_parse_descriptions(
             tag_table=tag_table,
             valid_dict=valid_dict,
             thumbs_dir=thumbs_dir,
+            strip_char_prefixes=strip_prefixes,
+            char_roster=char_roster,
         )
         if reason is not None or entry is None:
             failed.append((stem, reason or "parse_empty"))
@@ -441,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--crop-root", type=Path, default=None, help="Optional temp crop directory to clean up")
     ap.add_argument("--thumbs-dir", type=Path, default=None, help="Optional thumbnails directory to verify input")
     ap.add_argument("--valid-dict", type=Path, default=None, help="Optional offline Danbooru dictionary path")
+    ap.add_argument("--char-roster", type=Path, default=None, help="Optional char_roster.json path for safe prefix stripping")
     args = ap.parse_args(argv)
 
     stats = run_parse_descriptions(
@@ -455,6 +478,7 @@ def main(argv: list[str] | None = None) -> int:
         crop_root=args.crop_root,
         thumbs_dir=args.thumbs_dir,
         valid_dict_path=args.valid_dict,
+        char_roster_path=args.char_roster,
     )
     print(
         f"Parsed {stats['parsed']}/{stats['total']} descriptions "

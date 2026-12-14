@@ -21,17 +21,17 @@ except ImportError:
     import common
 
 ANIMADEX_SEARCH_URL = "https://animadex.net/api/characters/search"
+ROSTER_CACHE_TTL_SECONDS = 30 * 86400
 
 
 def to_search_query(raw_tag: str) -> str:
     """Convert raw character tag (e.g. 'katou_megumi_(saekano)') to Animadex search query."""
     s = raw_tag.strip()
-    # Strip trailing parenthetical copyright/series qualifier (both underscore and space forms)
     for sep in ("_(", " (", "\\("):
         if sep in s:
             s = s.split(sep, 1)[0]
             break
-    return s.replace("_", " ").strip()
+    return s.replace("_", " ").strip().lower()
 
 
 def _norm_match(value: str) -> str:
@@ -64,52 +64,16 @@ def load_char_freq(csv_path: Path, min_freq: int) -> dict[str, int]:
 
 
 def load_local_dict(path: Path | None) -> set[str]:
-    """Load offline tag dictionary from CSV (name/tag column) or JSON (list/dict)."""
-    if path is None or not path.exists():
-        return set()
-    suffix = path.suffix.lower()
-    names: set[str] = set()
-    if suffix == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            for k in data:
-                names.add(common.to_danbooru_key(str(k)))
-        elif isinstance(data, list):
-            for item in data:
-                if isinstance(item, dict):
-                    val = item.get("name") or item.get("tag") or ""
-                else:
-                    val = str(item)
-                if val:
-                    names.add(common.to_danbooru_key(val))
-        return names
-
-    with path.open("r", encoding="utf-8-sig", newline="") as fh:
-        reader = csv.reader(fh)
-        header = next(reader, None)
-        if not header:
-            return names
-        lowered = [h.strip().lower() for h in header]
-        if "name" in lowered:
-            idx = lowered.index("name")
-        elif "tag" in lowered:
-            idx = lowered.index("tag")
-        else:
-            idx = 0
-            # Header might actually be data if single column and not named 'name'/'tag'
-            if header[0] and header[0].strip().lower() not in ("name", "tag"):
-                names.add(common.to_danbooru_key(header[0].strip()))
-        for row in reader:
-            if len(row) > idx and row[idx].strip():
-                names.add(common.to_danbooru_key(row[idx].strip()))
-    return names
+    """Load offline tag dictionary from CSV/JSON/TXT as Danbooru keys."""
+    return common.load_valid_dict(path) or set()
 
 
 class RosterCache:
-    """Persistent JSONL or SQLite cache for Animadex character lookups."""
+    """Persistent JSONL or SQLite cache for confirmed Animadex character lookups (with TTL)."""
 
-    def __init__(self, path: Path | None) -> None:
+    def __init__(self, path: Path | None, ttl_seconds: int = ROSTER_CACHE_TTL_SECONDS) -> None:
         self.path = path
+        self.ttl = ttl_seconds
         self.is_sqlite = bool(path and path.suffix.lower() in (".sqlite", ".db"))
         self.data: dict[str, dict[str, Any]] = {}
         if self.path is not None:
@@ -118,6 +82,17 @@ class RosterCache:
                 self._init_sqlite()
             else:
                 self._load_jsonl()
+
+    def _is_fresh(self, rec: dict[str, Any], updated_at: float | None = None) -> bool:
+        if not rec.get("confirmed"):
+            return False
+        ts = updated_at if updated_at is not None else rec.get("updated_at")
+        if ts is None:
+            return True
+        try:
+            return (time.time() - float(ts)) < self.ttl
+        except (TypeError, ValueError):
+            return False
 
     def _init_sqlite(self) -> None:
         assert self.path is not None
@@ -128,12 +103,15 @@ class RosterCache:
                 "payload TEXT NOT NULL, "
                 "updated_at REAL NOT NULL)"
             )
-            rows = conn.execute("SELECT raw_tag, payload FROM char_cache").fetchall()
-            for raw_tag, payload in rows:
+            rows = conn.execute("SELECT raw_tag, payload, updated_at FROM char_cache").fetchall()
+            for raw_tag, payload, updated_at in rows:
                 try:
-                    self.data[raw_tag] = json.loads(payload)
+                    rec = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(rec, dict) and self._is_fresh(rec, updated_at):
+                    rec["updated_at"] = updated_at
+                    self.data[raw_tag] = rec
 
     def _load_jsonl(self) -> None:
         assert self.path is not None
@@ -147,25 +125,32 @@ class RosterCache:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            raw_tag = rec.get("raw_tag")
-            if raw_tag:
+            raw_tag = rec.get("raw_tag") if isinstance(rec, dict) else None
+            if raw_tag and self._is_fresh(rec):
                 self.data[raw_tag] = rec
 
     def get(self, raw_tag: str) -> dict[str, Any] | None:
-        return self.data.get(raw_tag)
+        rec = self.data.get(raw_tag)
+        if rec is None or not self._is_fresh(rec):
+            return None
+        return rec
 
     def put(self, raw_tag: str, entry: dict[str, Any]) -> None:
-        if self.path is None:
+        if self.path is None or not entry.get("confirmed"):
             return
+        now = time.time()
         payload = dict(entry)
         payload["raw_tag"] = raw_tag
+        payload["updated_at"] = now
+        if payload.get("anima_tag"):
+            payload["anima_tag"] = str(payload["anima_tag"]).strip().lower()
         self.data[raw_tag] = payload
         if self.is_sqlite:
             with sqlite3.connect(self.path) as conn:
                 conn.execute(
                     "INSERT OR REPLACE INTO char_cache (raw_tag, payload, updated_at) "
                     "VALUES (?, ?, ?)",
-                    (raw_tag, json.dumps(payload, ensure_ascii=False), time.time()),
+                    (raw_tag, json.dumps(payload, ensure_ascii=False), now),
                 )
         else:
             lines = [
@@ -232,7 +217,7 @@ def resolve_character(
     if cached is not None and cached.get("anima_tag"):
         return {
             "count": count,
-            "anima_tag": cached["anima_tag"],
+            "anima_tag": str(cached["anima_tag"]).strip().lower(),
             "source": cached.get("source", "cache"),
             "confirmed": bool(cached.get("confirmed", False)),
             "visual_hints": cached.get("visual_hints", []),
@@ -253,7 +238,7 @@ def resolve_character(
             hit, confirmed, note = _pick_animadex_match(raw_tag, query, results)
             if hit is not None:
                 trigger_raw = str(hit.get("trigger") or "").strip()
-                anima_tag = trigger_raw.split(",")[0].strip() if trigger_raw else query
+                anima_tag = (trigger_raw.split(",")[0].strip() if trigger_raw else query).lower()
                 entry = {
                     "count": count,
                     "anima_tag": anima_tag or query,
@@ -262,7 +247,8 @@ def resolve_character(
                     "visual_hints": _extract_visual_hints(hit),
                     "note": note,
                 }
-                cache.put(raw_tag, entry)
+                if confirmed:
+                    cache.put(raw_tag, entry)
                 return entry
             err_note = note
         except Exception as exc:  # noqa: BLE001
@@ -273,8 +259,7 @@ def resolve_character(
     # Fallback to local dict
     raw_key = common.to_danbooru_key(raw_tag)
     if raw_key in local_dict or raw_tag.lower() in local_dict:
-        # Preserve space-form with escaped parentheses if qualified
-        anima_guess = raw_tag.replace("_", " ").replace("(", r"\(").replace(")", r"\)")
+        anima_guess = raw_tag.strip().lower().replace("_", " ").replace("(", r"\(").replace(")", r"\)")
         if r"\\(" in anima_guess:
             anima_guess = anima_guess.replace(r"\\(", r"\(").replace(r"\\)", r"\)")
         return {

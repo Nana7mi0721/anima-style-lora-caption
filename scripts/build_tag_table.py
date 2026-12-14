@@ -14,18 +14,21 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     atomic_write_text,
+    collect_dataset_images,
     infer_slot,
+    is_banned,
+    is_multi_person,
     is_negative_token,
-    iter_images,
     load_per_image,
     load_rules,
+    load_valid_dict,
     norm_key,
     normalize_token,
     to_danbooru_key,
     upsert_per_image,
 )
 
-_DISAMBIG_NON_CHAR = {
+_DISAMBIG_NON_CHAR = frozenset({
     "(animal)",
     "(object)",
     "(symbol)",
@@ -36,7 +39,10 @@ _DISAMBIG_NON_CHAR = {
     "(meme)",
     "(food)",
     "(vehicle)",
-}
+})
+# Strict Danbooru character qualifier pattern: "<name> (<series>)" or "<name>_(<series>)"
+# Rejects fully wrapped tags like "(white shirt)".
+_CHAR_QUALIFIER_RE = re.compile(r"^[^()]+[\s_](?:\\)?\([^()]+\)$")
 _NSFW_SIGNAL_RE = re.compile(
     r"\b(?:nude|completely nude|nipples|pussy|penis|anus|cum|sex|vaginal|anal|"
     r"fellatio|paizuri|handjob|masturbation|spread legs|breasts out|one breast out)\b"
@@ -80,12 +86,14 @@ def _load_metadata_csv(path: Path | None) -> dict[str, dict[str, Any]]:
 
 
 def _is_char_candidate(raw_tag: str, meta_chars: set[str]) -> bool:
-    tl = raw_tag.strip().lower()
+    s = raw_tag.strip()
+    tl = s.lower()
     if to_danbooru_key(tl) in meta_chars or norm_key(tl) in meta_chars:
         return True
-    if r"\(" in raw_tag or "(" in raw_tag:
+    unescaped = tl.replace(r"\(", "(").replace(r"\)", ")")
+    if _CHAR_QUALIFIER_RE.fullmatch(s):
         for suffix in _DISAMBIG_NON_CHAR:
-            if tl.endswith(suffix):
+            if unescaped.endswith(suffix):
                 return False
         return True
     return False
@@ -93,6 +101,7 @@ def _is_char_candidate(raw_tag: str, meta_chars: set[str]) -> bool:
 
 def _detect_conflicts(tokens: list[str], rules: dict[str, Any]) -> list[str]:
     slots_cfg = rules.get("slots", {})
+    pre = rules.get("_sets", {})
     groups = slots_cfg.get("conflict_groups", {})
     exemptions = slots_cfg.get("conflict_exemptions", {})
     tok_set = set(tokens)
@@ -101,15 +110,11 @@ def _detect_conflicts(tokens: list[str], rules: dict[str, Any]) -> list[str]:
     if "solo" in tok_set and "solo focus" in tok_set:
         conflicts.append("solo+solo_focus")
 
-    multi_person = set(exemptions.get("multi_person_tokens", []))
-    is_multi = bool(tok_set & multi_person) or any(
-        re.match(r"^(?:[2-9]|\d{2,})\+?(?:girl|boy|other)s?$", t) for t in tok_set
-    )
-    if is_multi:
+    if is_multi_person(tok_set, rules):
         return conflicts
 
-    hair_exempt = set(exemptions.get("hair_color_exempt_tokens", []))
-    eye_exempt = set(exemptions.get("eye_color_exempt_tokens", []))
+    hair_exempt = pre.get("hair_color_exempt_tokens") or set(exemptions.get("hair_color_exempt_tokens", []))
+    eye_exempt = pre.get("eye_color_exempt_tokens") or set(exemptions.get("eye_color_exempt_tokens", []))
 
     for group_name, candidates in groups.items():
         if group_name == "hair_color" and (tok_set & hair_exempt):
@@ -160,19 +165,22 @@ def run_build_tag_table(
     drafts_dir: Path | None = None,
     rules_dir: Path | None = None,
     extra_rules: Path | None = None,
+    valid_dict_path: Path | None = None,
     min_tags: int = 20,
     min_char_freq: int = 4,
     trigger: str | None = None,
 ) -> dict[str, Any]:
     """Scan dataset + drafts + metadata to emit tag_table, review_todo, char_freq, and per_image."""
     rules = load_rules(rules_dir=rules_dir, extra_rules_path=extra_rules)
-    images = iter_images(dataset, recursive=True)
+    valid_dict = load_valid_dict(valid_dict_path)
+    images = collect_dataset_images(dataset, recursive=True)
     existing_per = load_per_image(per_image_path) if per_image_path else {}
     meta_records = _load_metadata_csv(metadata_csv)
     trigger_norm = trigger.strip().lower() if trigger else ""
 
     tag_counts: collections.Counter[str] = collections.Counter()
     char_counts: collections.Counter[str] = collections.Counter()
+    raw_examples: dict[str, str] = {}
     meta_artists: set[str] = set()
     meta_copyrights: set[str] = set()
     meta_chars: set[str] = set()
@@ -221,6 +229,7 @@ def run_build_tag_table(
             key = norm_key(raw)
             db_key = to_danbooru_key(raw)
             tag_counts[key] += 1
+            raw_examples.setdefault(key, raw)
 
             if _is_char_candidate(raw, meta_chars):
                 char_counts[key] += 1
@@ -230,7 +239,7 @@ def run_build_tag_table(
             if db_key in meta_artists or db_key in meta_copyrights:
                 continue
 
-            normed = normalize_token(raw, rules)
+            normed = normalize_token(raw, rules, valid_dict=valid_dict)
             for nt in normed:
                 if nt not in normalized_tokens:
                     normalized_tokens.append(nt)
@@ -280,12 +289,11 @@ def run_build_tag_table(
     aliases = vfix.get("aliases", {})
     color_downgrade = vfix.get("color_downgrade", {})
     multi_split = vfix.get("multi_split", {})
-    dep_drop = {norm_key(x) for x in vfix.get("deprecated_drop", [])}
-    banned_all = rules.get("banned", {}).get("banned_all", set())
-    score_year_re = rules.get("banned", {}).get("score_year_re", [])
+    dep_drop = rules.get("_sets", {}).get("deprecated_drop") or {norm_key(x) for x in vfix.get("deprecated_drop", [])}
 
     table_rows: list[dict[str, Any]] = []
     for tag, count in tag_counts.most_common():
+        raw_sample = raw_examples.get(tag, tag)
         db_key = to_danbooru_key(tag)
         if db_key in meta_artists:
             action, target, slot, note = "DELETE", "", "", "artist tag covered by trigger"
@@ -295,7 +303,7 @@ def run_build_tag_table(
             action, target, slot, note = "CHARACTER", "", "1", "character tag candidate"
         elif tag in rules.get("neg_keep", set()):
             action, target, slot, note = "KEEP", "", infer_slot(tag, rules), "verified negative-prefix Danbooru tag"
-        elif is_negative_token(tag, rules):
+        elif is_negative_token(tag, rules, valid_dict):
             action, target, slot, note = "DELETE", "", "", "disallowed negative token"
         elif tag in rules.get("whitelist", set()):
             action, target, slot, note = "KEEP", "", infer_slot(tag, rules), "approved visual descriptor whitelist"
@@ -313,10 +321,23 @@ def run_build_tag_table(
             action, target, slot, note = "NORMALIZE", tgt, infer_slot(tgt, rules), "compound color downgrade"
         elif tag in dep_drop or db_key in dep_drop:
             action, target, slot, note = "DELETE", "", "", "deprecated without replacement"
-        elif tag in banned_all or any(rx.match(tag) or rx.match(db_key) for rx in score_year_re):
+        elif is_banned(tag, rules):
             action, target, slot, note = "DELETE", "", "", "banned meta/quality/text/score tag"
         else:
-            action, target, slot, note = "KEEP", "", infer_slot(tag, rules), "visual fact tag"
+            # Unified cleaning contract: verify through normalize_token() before deciding KEEP vs NORMALIZE vs DELETE
+            normed = normalize_token(raw_sample, rules, valid_dict=valid_dict)
+            if not normed:
+                action, target, slot, note = "DELETE", "", "", "dropped by normalization (noise/CJK/prose/invalid)"
+            elif len(normed) > 1:
+                action = "NORMALIZE"
+                target = ";".join(normed)
+                slot = infer_slot(normed[0], rules)
+                note = "normalized into multiple canonical tags"
+            elif normed[0] != tag:
+                tgt = normed[0]
+                action, target, slot, note = "NORMALIZE", tgt, infer_slot(tgt, rules), "cleaned by normalization rules"
+            else:
+                action, target, slot, note = "KEEP", "", infer_slot(tag, rules), "visual fact tag"
 
         table_rows.append(
             {
@@ -374,6 +395,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--drafts-dir", type=Path, default=None, help="Optional draft captions directory")
     ap.add_argument("--rules-dir", type=Path, default=None, help="Override rules directory")
     ap.add_argument("--extra-rules", type=Path, default=None, help="Optional dataset wash_rules.json")
+    ap.add_argument("--valid-dict", type=Path, default=None, help="Optional offline Danbooru dictionary path")
     ap.add_argument("--min-tags", type=int, default=20, help="Minimum expected tag count excluding trigger")
     ap.add_argument("--min-char-freq", type=int, default=4, help="Character frequency threshold (default: 4)")
     ap.add_argument("--trigger", default=None, help="Optional trigger token to exclude from counts")
@@ -389,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         drafts_dir=args.drafts_dir,
         rules_dir=args.rules_dir,
         extra_rules=args.extra_rules,
+        valid_dict_path=args.valid_dict,
         min_tags=args.min_tags,
         min_char_freq=args.min_char_freq,
         trigger=args.trigger,

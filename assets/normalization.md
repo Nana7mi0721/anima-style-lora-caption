@@ -15,7 +15,7 @@
 | `rules/parent_fold.json` | `parent_to_children`（有具体子标签时折叠泛化父标签，如 `cat ears`→删 `animal ears`）与 `generic_drop_on_modifier`（并存 `white dress` 时删 `dress`） |
 | `rules/banned.json` | `meta`、`quality`、`text_family`（已废弃的 `text`/`japanese text` 等整族）、`score_year_regex` |
 | `rules/neg_keep.txt` | 合法的 Danbooru `no *` 否定前缀白名单（如 `no panties`、`no bra`、`no humans`、`no pupils`、`no shoes`、`no socks` 等） |
-| `rules/slots.json` | `slot_order`（1~7）、`field_to_slot`（`POSE`→3、`WATERMARK`/`TEXT`→7）、`slot1_people`、`pose_tokens`、`composition_tokens`、`watermark_tokens`、`protected_tokens`、`trim_tiers`（1~4 级自动裁剪优先级）、`conflict_groups`、`conflict_exemptions` |
+| `rules/slots.json` | `slot_order`（1~7）、`field_to_slot`（`POSE`/`ACTS`/`FLUIDS`→3、`SCENE`→4、`WATERMARK`/`TEXT`→7）、`slot1_people`、`pose_tokens`、`slot3_nsfw_tokens`、`slot4_scene_tokens`、`composition_tokens`、`watermark_tokens`、`scene_text_tokens`、`protected_tokens`、`trim_tiers`（1~4 级自动裁剪优先级）、`conflict_groups`、`conflict_exemptions` |
 | `rules/prompt_templates.json` | 按 `task_type` × `rating` 及缺口预设拼装的模块化提示词配置 |
 
 ### 1.1 容易踩坑的关键规则
@@ -81,7 +81,7 @@
 ### 5.2 在线批量校验、SQLite 缓存与 3 态输出
 
 `scripts/validate_captions.py --online` 调用 `https://danbooru.donmai.us/tags.json`：
-- 参数：`search[name_comma]`（**逗号拼接**，非空格）、每批 `120` 个、`limit = len(batch) * 2`（防止 `limit=0` 只返回 1 条）。跳过 `@trigger`、whitelist 描写词与合法转义角色名。
+- 参数：`search[name_comma]`（**逗号拼接**，非空格）、每批 `120` 个、`limit = len(batch) * 2`（防止 `limit=0` 只返回 1 条）。跳过 `@trigger`、whitelist 描写词、合法转义角色名，以及 `--char-roster` 中已确认的 Animadex 角色名（记录于 `online.skipped_roster_chars`）。
 - 支持 `--proxy <url>`、必要时 `--use-curl`（走 `curl -x`）以及 `--auth user:key`（或环境变量 `DANBOORU_LOGIN` / `DANBOORU_API_KEY`）。
 - **持久化 SQLite 缓存（`--cache danbooru_cache.sqlite`）**：已确认查询按 TTL（如 30 天）落盘，复跑直接命中缓存，避免重复请求。
 - **严格 3 态判定**：

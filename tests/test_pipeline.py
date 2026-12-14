@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -802,7 +804,7 @@ class TestApplyCaptionsAndEndToEnd(unittest.TestCase):
             draft_text=None,
             override=None,
             max_tags=45,
-            trim_mode="report",
+            trim_mode="warn",
         )
         self.assertIn("speech bubble", cap)
         self.assertIn("sound effects", cap)
@@ -829,6 +831,650 @@ class TestApplyCaptionsAndEndToEnd(unittest.TestCase):
             )
             self.assertIn("trigger_has_space", errs)
             self.assertNotIn("watermark_mismatch", errs)
+
+
+class TestFullReviewRegressions(unittest.TestCase):
+    def test_p0_1_slot3_slot4_presets_and_tag_table_protection(self) -> None:
+        rules = common.load_rules()
+        self.assertEqual(common.infer_slot("indoors", rules), "4")
+        self.assertEqual(common.infer_slot("bedroom", rules), "4")
+        self.assertEqual(common.infer_slot("white background", rules), "4")
+        self.assertEqual(common.infer_slot("pastel floral background", rules), "4")
+        self.assertEqual(common.infer_slot("sex", rules), "3")
+        self.assertEqual(common.infer_slot("cum", rules), "3")
+        self.assertEqual(common.infer_slot("pussy", rules), "3")
+        self.assertEqual(common.infer_slot("no humans", rules), "1")
+        self.assertEqual(common.infer_slot("faceless female", rules), "1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            ds.mkdir()
+            for stem in ("0001", "0002", "0003"):
+                Image.new("RGB", (32, 32)).save(ds / f"{stem}.png")
+
+            per_img = root / "per_image.json"
+            base_slot2 = [
+                "blonde hair", "long hair", "blue eyes", "smile", "blush",
+                "looking at viewer", "small breasts", "white dress", "frills",
+                "ribbon", "thighhighs", "shoes", "ahoge", "sidelocks",
+                "hairclip", "choker", "earrings", "bracelet",
+            ]
+            common.atomic_write_json(per_img, {
+                # 0001: slots 1, 2, 3, 4 present (missing 5, 6) -> composition_only
+                "0001": {"tags_a": ["1girl", "solo", "sex", "cum", "indoors", "bedroom"] + base_slot2},
+                # 0002: slots 2, 3, 4 present (missing 1, 5, 6) -> people_and_composition
+                "0002": {"tags_a": ["sitting", "indoors", "window"] + base_slot2},
+                # 0003: all 1..6 present -> priority skip
+                "0003": {"tags_a": ["1girl", "solo", "standing", "indoors", "day", "cowboy shot"] + base_slot2},
+            })
+
+            out_table = root / "tag_table.csv"
+            out_todo = root / "review_todo.csv"
+            build_tag_table.run_build_tag_table(
+                dataset=ds,
+                out_table=out_table,
+                out_todo=out_todo,
+                out_chars=root / "char_freq.csv",
+                per_image_path=per_img,
+                min_tags=20,
+            )
+            with out_todo.open("r", encoding="utf-8-sig") as fh:
+                by_stem = {r["stem"]: r for r in csv.DictReader(fh)}
+            self.assertEqual(by_stem["0001"]["preset"], "composition_only")
+            self.assertNotIn("3", by_stem["0001"]["missing_slots"])
+            self.assertNotIn("4", by_stem["0001"]["missing_slots"])
+            self.assertEqual(by_stem["0002"]["preset"], "people_and_composition")
+            self.assertEqual(by_stem["0003"]["priority"], "skip")
+
+            # Deliberately poison tag_table with slot=2 for indoors & sex; parse_descriptions must keep SCENE=4 & ACTS=3
+            poisoned_table = root / "poisoned_table.csv"
+            poisoned_table.write_text(
+                "tag,count,action,target,slot,note\nindoors,1,KEEP,,2,wrong\nsex,1,KEEP,,2,wrong\n",
+                encoding="utf-8",
+            )
+            desc = root / "desc"
+            desc.mkdir()
+            (desc / "0001.json").write_text(
+                json.dumps({"PEOPLE": ["1girl"], "ACTS": ["sex"], "FLUIDS": ["cum"], "SCENE": ["indoors"]}),
+                encoding="utf-8",
+            )
+            out_sup = root / "sup.json"
+            parse_descriptions.run_parse_descriptions(
+                desc_dir=desc,
+                out_json=out_sup,
+                out_failed=root / "failed.txt",
+                out_review=root / "review.txt",
+                tag_table_path=poisoned_table,
+            )
+            sup = json.loads(out_sup.read_text(encoding="utf-8"))
+            self.assertIn("indoors", sup["0001"]["slots"]["4"])
+            self.assertIn("sex", sup["0001"]["slots"]["3"])
+            self.assertIn("cum", sup["0001"]["slots"]["3"])
+
+    def test_p0_2_e2e_scene_text_without_watermark(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            desc = root / "desc"
+            staged = root / "staged"
+            ds.mkdir()
+            desc.mkdir()
+            Image.new("RGB", (32, 32)).save(ds / "0001.png")
+
+            per_img = root / "per_image.json"
+            common.atomic_write_json(per_img, {
+                "0001": {"tags_a": ["1girl", "solo", "watermark", "signature", "blonde hair", "blue eyes"]},
+            })
+            (desc / "0001.json").write_text(
+                json.dumps({
+                    "PEOPLE": ["1girl", "solo"],
+                    "WATERMARK": [],
+                    "TEXT": ["speech bubble", "sound effects"],
+                }),
+                encoding="utf-8",
+            )
+            sup_path = root / "supplement.json"
+            parse_descriptions.run_parse_descriptions(
+                desc_dir=desc,
+                out_json=sup_path,
+                out_failed=root / "failed.txt",
+                out_review=root / "review.txt",
+                dataset=ds,
+            )
+            sup = json.loads(sup_path.read_text(encoding="utf-8"))
+            self.assertFalse(sup["0001"]["watermark"]["present"])
+            self.assertEqual(sup["0001"]["watermark"]["tokens"], [])
+            self.assertEqual(sup["0001"]["scene_text"], ["speech bubble", "sound effects"])
+
+            rc_m = merge_captions.main([
+                "--mode", "three-source",
+                "--trigger", "@myart",
+                "--dataset", str(ds),
+                "--out-dir", str(staged),
+                "--per-image", str(per_img),
+                "--supplement", str(sup_path),
+            ])
+            self.assertEqual(rc_m, 0)
+            cap = (staged / "0001.txt").read_text(encoding="utf-8")
+            self.assertIn("speech bubble", cap)
+            self.assertIn("sound effects", cap)
+            self.assertNotIn("watermark", cap)
+            self.assertNotIn("signature", cap)
+
+            rep_path = root / "val.json"
+            rc_v = validate_captions.main([
+                "--captions-dir", str(staged),
+                "--dataset", str(ds),
+                "--trigger", "@myart",
+                "--min-tags", "1",
+                "--watermark-ledger", str(sup_path),
+                "--out-report", str(rep_path),
+            ])
+            self.assertEqual(rc_v, 0)
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertNotIn("watermark_mismatch", rep["errors"])
+
+    def test_p0_3_e2e_animadex_char_roster_online_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            staged = root / "staged"
+            ds.mkdir()
+            Image.new("RGB", (32, 32)).save(ds / "0001.png")
+
+            freq_csv = root / "char_freq.csv"
+            freq_csv.write_text("tag,count\nkatou_megumi_(saekano),6\n", encoding="utf-8")
+            roster_path = root / "char_roster.json"
+            fake_animadex = {
+                "results": [{
+                    "slug": "katou_megumi_(saekano)",
+                    "name": "katou megumi",
+                    "trigger": "katou megumi, saekano",
+                }]
+            }
+            with mock.patch("common.http_get_json", return_value=fake_animadex):
+                self.assertEqual(lookup_chars.main([
+                    "--char-freq", str(freq_csv),
+                    "--min-freq", "4",
+                    "--out", str(roster_path),
+                ]), 0)
+
+            # Add an unconfirmed entry as well to ensure confirmed_only=True doesn't exempt unconfirmed guesses
+            roster_data = json.loads(roster_path.read_text(encoding="utf-8"))
+            roster_data["unconfirmed_char"] = {"anima_tag": "bogus guest", "confirmed": False, "source": "fallback"}
+            common.atomic_write_json(roster_path, roster_data)
+
+            per_img = root / "per_image.json"
+            common.atomic_write_json(per_img, {
+                "0001": {"characters_a": ["katou_megumi_(saekano)"], "tags_a": ["1girl", "solo"]},
+            })
+            self.assertEqual(merge_captions.main([
+                "--mode", "three-source",
+                "--trigger", "@myart",
+                "--dataset", str(ds),
+                "--out-dir", str(staged),
+                "--per-image", str(per_img),
+                "--char-roster", str(roster_path),
+            ]), 0)
+            self.assertIn("katou megumi", (staged / "0001.txt").read_text(encoding="utf-8"))
+
+            def fake_danbooru(url: str, params: dict | None = None, **kwargs: object) -> object:
+                # Danbooru does NOT have `katou_megumi` (it only has katou_megumi_(saekano))
+                return [
+                    {"name": "1girl", "category": 0, "post_count": 5000000, "is_deprecated": False},
+                    {"name": "solo", "category": 0, "post_count": 4000000, "is_deprecated": False},
+                ]
+
+            rep_path = root / "val_online.json"
+            with mock.patch("common.http_get_json", side_effect=fake_danbooru):
+                rc_v = validate_captions.main([
+                    "--captions-dir", str(staged),
+                    "--dataset", str(ds),
+                    "--trigger", "@myart",
+                    "--min-tags", "1",
+                    "--char-roster", str(roster_path),
+                    "--online",
+                    "--out-report", str(rep_path),
+                ])
+            self.assertEqual(rc_v, 0)
+            rep = json.loads(rep_path.read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["online_invalid"], 0)
+            self.assertIn("katou megumi", rep["online"]["skipped_roster_chars"])
+
+    def test_p0_4_dirty_draft_cleaning_tag_table_keep_and_semicolon_split(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            ds.mkdir()
+            Image.new("RGB", (32, 32)).save(ds / "0001.png")
+            (ds / "0001.txt").write_text(
+                ", @myart, 1girl, solo, (white shirt), slightly smile, smile., 中文噪声",
+                encoding="utf-8",
+            )
+            out_table = root / "tag_table.csv"
+            out_chars = root / "char_freq.csv"
+            build_tag_table.run_build_tag_table(
+                dataset=ds,
+                out_table=out_table,
+                out_todo=root / "todo.csv",
+                out_chars=out_chars,
+                trigger="@myart",
+            )
+            with out_chars.open("r", encoding="utf-8-sig") as fh:
+                self.assertEqual(list(csv.DictReader(fh)), [], "(white shirt) must NOT be classified as character")
+            with out_table.open("r", encoding="utf-8-sig") as fh:
+                rows = {r["tag"]: r for r in csv.DictReader(fh)}
+            self.assertEqual(rows["(white shirt)"]["action"], "NORMALIZE")
+            self.assertEqual(rows["(white shirt)"]["target"], "white shirt")
+            self.assertEqual(rows["slightly smile"]["action"], "NORMALIZE")
+            self.assertEqual(rows["slightly smile"]["target"], "smile")
+            self.assertEqual(rows["smile."]["action"], "NORMALIZE")
+            self.assertEqual(rows["smile."]["target"], "smile")
+            self.assertEqual(rows["中文噪声"]["action"], "DELETE")
+
+            # Even if a legacy tag_table marks dirty tokens KEEP, merge_captions must NOT bypass normalize_token
+            legacy_table = root / "legacy_table.csv"
+            legacy_table.write_text(
+                "\n".join([
+                    "tag,count,action,target,slot,note",
+                    "(white shirt),1,KEEP,,2,legacy",
+                    "中文噪声,1,KEEP,,2,legacy",
+                    "custom combo,1,NORMALIZE,ribbon;frills,2,multi split",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            desc = root / "desc"
+            desc.mkdir()
+            (desc / "0001.json").write_text(
+                json.dumps({"PEOPLE": ["1girl", "solo"], "CLOTHING": ["custom combo"]}),
+                encoding="utf-8",
+            )
+            sup_path = root / "sup.json"
+            parse_descriptions.run_parse_descriptions(
+                desc_dir=desc,
+                out_json=sup_path,
+                out_failed=root / "failed.txt",
+                out_review=root / "review.txt",
+                tag_table_path=legacy_table,
+            )
+            sup = json.loads(sup_path.read_text(encoding="utf-8"))
+            self.assertIn("ribbon", sup["0001"]["slots"]["2"])
+            self.assertIn("frills", sup["0001"]["slots"]["2"])
+            self.assertNotIn("ribbon;frills", sup["0001"]["slots"]["2"])
+
+            staged = root / "staged"
+            self.assertEqual(merge_captions.main([
+                "--mode", "two-source",
+                "--trigger", "@myart",
+                "--dataset", str(ds),
+                "--out-dir", str(staged),
+                "--supplement", str(sup_path),
+                "--tag-table", str(legacy_table),
+            ]), 0)
+            toks = [t.strip() for t in (staged / "0001.txt").read_text(encoding="utf-8").split(",")]
+            self.assertIn("white shirt", toks)
+            self.assertIn("smile", toks)
+            self.assertIn("ribbon", toks)
+            self.assertIn("frills", toks)
+            for bad in ("(white shirt)", "slightly smile", "smile.", "中文噪声", "ribbon;frills"):
+                self.assertNotIn(bad, toks)
+
+    def test_p0_5_duplicate_stem_collision_fail_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds = root / "ds"
+            (ds / "10_artist").mkdir(parents=True)
+            (ds / "2_bonus").mkdir(parents=True)
+            Image.new("RGB", (32, 32)).save(ds / "10_artist" / "0001.png")
+            Image.new("RGB", (32, 32)).save(ds / "2_bonus" / "0001.png")
+
+            with self.assertRaises(ValueError):
+                common.collect_dataset_images(ds, recursive=True)
+            with self.assertRaises(ValueError):
+                make_thumbs.run_make_thumbs(ds, root / "thumbs", recursive=True)
+            with self.assertRaises(ValueError):
+                build_tag_table.run_build_tag_table(
+                    dataset=ds,
+                    out_table=root / "t.csv",
+                    out_todo=root / "todo.csv",
+                    out_chars=root / "c.csv",
+                )
+            with self.assertRaises(ValueError):
+                parse_descriptions.run_parse_descriptions(
+                    desc_dir=root / "desc",
+                    out_json=root / "sup.json",
+                    out_failed=root / "f.txt",
+                    out_review=root / "r.txt",
+                    dataset=ds,
+                )
+            with self.assertRaises(ValueError):
+                merge_captions.main([
+                    "--mode", "vision-only",
+                    "--trigger", "@myart",
+                    "--dataset", str(ds),
+                    "--out-dir", str(root / "staged"),
+                ])
+            with self.assertRaises(ValueError):
+                apply_captions.main([
+                    "--staged-dir", str(ds),
+                    "--dataset", str(ds),
+                ])
+
+            # Multi-subdir dataset with UNIQUE stems works cleanly in recursive validate_captions
+            ds_ok = root / "ds_ok"
+            (ds_ok / "diff1").mkdir(parents=True)
+            (ds_ok / "diff2").mkdir(parents=True)
+            Image.new("RGB", (32, 32)).save(ds_ok / "diff1" / "0001.png")
+            Image.new("RGB", (32, 32)).save(ds_ok / "diff2" / "0002.png")
+            (ds_ok / "diff1" / "0001.txt").write_bytes(b"@myart, 1girl, solo")
+            (ds_ok / "diff2" / "0002.txt").write_bytes(b"@myart, 1boy, solo")
+            self.assertEqual(validate_captions.main([
+                "--captions-dir", str(ds_ok),
+                "--dataset", str(ds_ok),
+                "--trigger", "@myart",
+                "--min-tags", "1",
+            ]), 0)
+
+    def test_p1_fixes_multi_person_bare_trigger_two_source_prefix_unknown_valid_dict_apply_gate(self) -> None:
+        rules = common.load_rules()
+
+        # P1-1: hetero/yuri/yaoi/bisexual reconciled consistently & 1girl+1boy exempted in build_tag_table
+        cap_hetero, _ = merge_captions.merge_single_image(
+            "0001",
+            mode="three-source",
+            trigger="@myart",
+            target_type="style",
+            rules=rules,
+            tag_table={},
+            tag_table_slots={},
+            char_roster={},
+            char_tags=set(),
+            per_rec={"tags_a": ["1girl", "solo", "hetero"]},
+            sup_rec=None,
+            draft_text=None,
+            override=None,
+            max_tags=45,
+            trim_mode="warn",
+        )
+        self.assertNotIn("solo", [t.strip() for t in cap_hetero.split(",")])
+        self.assertEqual(
+            build_tag_table._detect_conflicts(["1girl", "1boy", "blonde hair", "black hair"], rules),
+            [],
+        )
+
+        # P1-2: Bare trigger without '@' must NOT trigger stray_at_symbol
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            caps = root / "caps"
+            caps.mkdir()
+            (caps / "0001.txt").write_bytes(b"mychar, 1girl, solo, smile")
+            errs, _, _, _ = validate_captions.validate_offline(
+                caps, dataset_dir=None, trigger="mychar", rules=rules, min_tags=1, max_tags=45,
+            )
+            self.assertEqual(errs, {})
+
+            # P1-3: two-source C-source hallucinated hetero & open mouth must NOT overwrite B's solo & closed mouth
+            cap_2s, _ = merge_captions.merge_single_image(
+                "0001",
+                mode="two-source",
+                trigger="@myart",
+                target_type="style",
+                rules=rules,
+                tag_table={},
+                tag_table_slots={},
+                char_roster={},
+                char_tags=set(),
+                per_rec=None,
+                sup_rec={"slots": {"1": ["1girl", "solo"], "2": ["closed mouth"]}},
+                draft_text="1girl, hetero, open mouth, ribbon",
+                override=None,
+                max_tags=45,
+                trim_mode="warn",
+            )
+            toks_2s = [t.strip() for t in cap_2s.split(",")]
+            self.assertIn("solo", toks_2s)
+            self.assertIn("closed mouth", toks_2s)
+            self.assertIn("ribbon", toks_2s)
+            self.assertNotIn("hetero", toks_2s)
+            self.assertNotIn("open mouth", toks_2s)
+
+            # P1-4: aqua_(konosuba) must NOT corrupt aqua hair/eyes, while kanne brown eyes strips cleanly in B/C (not A)
+            roster = {"aqua_(konosuba)": "aqua", "kanne_(sousou_no_frieren)": "kanne"}
+            char_tags = {"aqua", "kanne"}
+            prefixes = common.extract_char_strip_prefixes(roster, char_tags)
+            self.assertNotIn("aqua", prefixes)
+            self.assertIn("kanne", prefixes)
+            self.assertEqual(common.normalize_token("aqua hair", rules, strip_char_prefixes={"aqua"}), ["aqua hair"])
+            self.assertEqual(common.normalize_token("kanne brown eyes", rules, strip_char_prefixes=prefixes), ["brown eyes"])
+
+            cap_a, _ = merge_captions.merge_single_image(
+                "0001",
+                mode="three-source",
+                trigger="@myart",
+                target_type="style",
+                rules=rules,
+                tag_table={},
+                tag_table_slots={},
+                char_roster=roster,
+                char_tags=char_tags,
+                per_rec={"tags_a": ["1girl", "solo", "aqua hair", "aqua eyes", "kanne custom coat"]},
+                sup_rec={"slots": {"2": ["kanne brown eyes"]}},
+                draft_text=None,
+                override=None,
+                max_tags=45,
+                trim_mode="warn",
+            )
+            toks_a = [t.strip() for t in cap_a.split(",")]
+            self.assertIn("aqua hair", toks_a)
+            self.assertIn("aqua eyes", toks_a)
+            self.assertIn("kanne custom coat", toks_a)  # Source A not stripped
+            self.assertIn("brown eyes", toks_a)         # Source B stripped
+
+            # P1-5: CHARACTER: ["unknown"] filtered out by parse_descriptions
+            desc = root / "desc"
+            desc.mkdir()
+            (desc / "0001.json").write_text(
+                json.dumps({"PEOPLE": ["1girl", "solo"], "CHARACTER": ["unknown", "none"]}),
+                encoding="utf-8",
+            )
+            entry, reason, _ = parse_descriptions.parse_single_stem("0001", desc / "0001.json", rules, {}, None)
+            self.assertIsNone(reason)
+            assert entry is not None
+            self.assertNotIn("unknown", entry["slots"].get("1", []))
+            self.assertEqual(entry["character"], "")
+
+            # P1-6: --valid-dict preserves valid Danbooru `no *` tags across merge & validate
+            vdict = root / "valid_dict.txt"
+            vdict.write_text("no_hat\n", encoding="utf-8")
+            ds = root / "ds"
+            staged = root / "staged"
+            ds.mkdir()
+            Image.new("RGB", (32, 32)).save(ds / "0001.png")
+            sup_p = root / "sup_vdict.json"
+            common.atomic_write_json(sup_p, {"0001": {"slots": {"1": ["1girl", "solo"], "2": ["no hat"]}}})
+            self.assertEqual(merge_captions.main([
+                "--mode", "vision-only",
+                "--trigger", "@myart",
+                "--dataset", str(ds),
+                "--out-dir", str(staged),
+                "--supplement", str(sup_p),
+                "--valid-dict", str(vdict),
+            ]), 0)
+            self.assertIn("no hat", (staged / "0001.txt").read_text(encoding="utf-8"))
+            self.assertEqual(validate_captions.main([
+                "--captions-dir", str(staged),
+                "--dataset", str(ds),
+                "--trigger", "@myart",
+                "--min-tags", "1",
+                "--valid-dict", str(vdict),
+            ]), 0)
+
+            # P1-6: apply_captions --apply without --validation-report is BLOCKED unless --skip-validation-gate
+            rc_no_rep = apply_captions.main([
+                "--staged-dir", str(staged),
+                "--dataset", str(ds),
+                "--backup-dir", str(root / "bak"),
+                "--trigger", "@myart",
+                "--out-summary", str(root / "sum.json"),
+                "--apply",
+            ])
+            self.assertEqual(rc_no_rep, 1)
+            self.assertFalse((ds / "0001.txt").exists())
+
+            rc_skip = apply_captions.main([
+                "--staged-dir", str(staged),
+                "--dataset", str(ds),
+                "--backup-dir", str(root / "bak"),
+                "--trigger", "@myart",
+                "--out-summary", str(root / "sum.json"),
+                "--skip-validation-gate",
+                "--apply",
+            ])
+            self.assertEqual(rc_skip, 0)
+            self.assertTrue((ds / "0001.txt").is_file())
+
+    def test_p2_hygiene_caching_http_kaomoji_and_preflight(self) -> None:
+        rules = common.load_rules()
+
+        # P2-1: watermark + logo coexist without silent MARK_EXCLUSIVE drop
+        cap_wm, _ = merge_captions.merge_single_image(
+            "0001",
+            mode="vision-only",
+            trigger="@myart",
+            target_type="style",
+            rules=rules,
+            tag_table={},
+            tag_table_slots={},
+            char_roster={},
+            char_tags=set(),
+            per_rec=None,
+            sup_rec={"slots": {"1": ["1girl", "solo"], "7": ["watermark", "signature", "logo"]}},
+            draft_text=None,
+            override=None,
+            max_tags=45,
+            trim_mode="warn",
+        )
+        self.assertIn("watermark", cap_wm)
+        self.assertIn("logo", cap_wm)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # P2-3: trailing kaomoji `;_;` must NOT raise trailing_punctuation or underscore_form
+            caps = root / "caps_km"
+            caps.mkdir()
+            (caps / "0001.txt").write_bytes(b"@myart, 1girl, solo, ;_;")
+            errs, _, _, _ = validate_captions.validate_offline(
+                caps, dataset_dir=None, trigger="@myart", rules=rules, min_tags=1, max_tags=45,
+            )
+            self.assertNotIn("trailing_punctuation", errs)
+            self.assertNotIn("underscore_form", errs)
+
+            # P2-2: SQLite IN chunking (>1000 keys) + batched/cached alias suggestions
+            cache_db = root / "cache.sqlite"
+            cache = validate_captions.DanbooruTagCache(cache_db)
+            big_keys = [f"tag_{i}" for i in range(1100)]
+            cache.put_many({k: {"status": "VALID", "post_count": 10, "is_deprecated": False} for k in big_keys})
+            got = cache.get_many(big_keys)
+            self.assertEqual(len(got), 1100)
+
+            alias_calls: list[dict[str, Any]] = []
+            def fake_batch_http(url: str, params: dict | None = None, **kwargs: object) -> object:
+                if "tags.json" in url:
+                    return []
+                if "tag_aliases.json" in url:
+                    alias_calls.append(dict(params or {}))
+                    return [
+                        {"antecedent_name": "bad_one", "consequent_name": "good_one"},
+                        {"antecedent_name": "bad_two", "consequent_name": "good_two"},
+                    ]
+                return []
+
+            with mock.patch("common.http_get_json", side_effect=fake_batch_http):
+                res1 = validate_captions.validate_online(
+                    {"bad one", "bad two"},
+                    rules=rules,
+                    cache_path=cache_db,
+                    batch_size=120,
+                    proxy=None,
+                    use_curl=False,
+                    auth=None,
+                    suggest_aliases=True,
+                )
+            self.assertEqual(len(alias_calls), 1, "Multiple invalid tags should query tag_aliases in a single batch")
+            self.assertEqual(res1["alias_suggestions"]["bad one"]["consequent"], "good one")
+            self.assertEqual(res1["alias_suggestions"]["bad two"]["consequent"], "good two")
+
+            # Second run should hit SQLite alias cache (0 HTTP calls)
+            with mock.patch("common.http_get_json", side_effect=fake_batch_http) as m2:
+                res2 = validate_captions.validate_online(
+                    {"bad one", "bad two"},
+                    rules=rules,
+                    cache_path=cache_db,
+                    batch_size=120,
+                    proxy=None,
+                    use_curl=False,
+                    auth=None,
+                    suggest_aliases=True,
+                )
+                self.assertEqual(m2.call_count, 0)
+            self.assertEqual(res2["alias_suggestions"]["bad one"]["consequent"], "good one")
+
+            # P2-2: RosterCache skips unconfirmed fuzzy hits and lowercases anima_tag
+            rcache_path = root / "roster_cache.jsonl"
+            rcache = lookup_chars.RosterCache(rcache_path)
+            fuzzy_resp = {"results": [{"slug": "other_slug", "name": "Some Other", "trigger": "Some Other"}]}
+            with mock.patch("common.http_get_json", return_value=fuzzy_resp):
+                entry_fuzzy = lookup_chars.resolve_character("mystery_girl", 5, rcache, set())
+            self.assertFalse(entry_fuzzy["confirmed"])
+            self.assertEqual(entry_fuzzy["anima_tag"], "some other")
+            self.assertIsNone(rcache.get("mystery_girl"), "Unconfirmed fuzzy match must NOT be persisted to cache")
+
+            # P2-2: http_get_json fails fast on HTTP 404 (no retries) and passes curl auth via stdin (-K -)
+            http404 = urllib.error.HTTPError("https://example.com", 404, "Not Found", {}, io.BytesIO(b""))
+            fake_opener = mock.MagicMock()
+            fake_opener.open.side_effect = http404
+            with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+                with self.assertRaises(RuntimeError):
+                    common.http_get_json("https://example.com/x", retries=3)
+            self.assertEqual(fake_opener.open.call_count, 1, "404 must fail fast without retrying")
+
+            fake_proc = mock.MagicMock(returncode=0, stdout="{}", stderr="")
+            with mock.patch("subprocess.run", return_value=fake_proc) as m_sub:
+                common.http_get_json("https://example.com/x", auth=("alice", "secret_key"), use_curl=True)
+            called_cmd = m_sub.call_args.args[0]
+            self.assertNotIn("-u", called_cmd)
+            self.assertNotIn("secret_key", " ".join(called_cmd))
+            self.assertIn("-K", called_cmd)
+            self.assertIn("alice:secret_key", m_sub.call_args.kwargs.get("input", ""))
+
+            # P2-3: apply_captions preflight aborts BEFORE modifying any dataset file; backup avoids same-second collision
+            ds_pf = root / "ds_pf"
+            st_pf = root / "st_pf"
+            bak_pf = root / "bak_pf"
+            ds_pf.mkdir()
+            st_pf.mkdir()
+            Image.new("RGB", (32, 32)).save(ds_pf / "0001.png")
+            Image.new("RGB", (32, 32)).save(ds_pf / "0002.png")
+            (ds_pf / "0001.txt").write_bytes(b"orig_1")
+            (ds_pf / "0002.txt").write_bytes(b"orig_2")
+            (st_pf / "0001.txt").write_bytes(b"@myart, 1girl, solo")
+            (st_pf / "0002.txt").write_bytes(b"@wrong, 1girl\nline2")
+            rc_pf = apply_captions.main([
+                "--staged-dir", str(st_pf),
+                "--dataset", str(ds_pf),
+                "--backup-dir", str(bak_pf),
+                "--trigger", "@myart",
+                "--skip-validation-gate",
+                "--apply",
+            ])
+            self.assertEqual(rc_pf, 1)
+            self.assertEqual((ds_pf / "0001.txt").read_bytes(), b"orig_1", "Preflight failure must leave 0001 untouched")
+
+            b1, _ = apply_captions._snapshot_backup(ds_pf, bak_pf)
+            b2, _ = apply_captions._snapshot_backup(ds_pf, bak_pf)
+            self.assertNotEqual(b1, b2, "Backups taken in the same second must not overwrite each other")
 
 
 if __name__ == "__main__":

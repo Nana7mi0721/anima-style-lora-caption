@@ -26,44 +26,10 @@ except ImportError:
 DANBOORU_TAGS_URL = "https://danbooru.donmai.us/tags.json"
 DANBOORU_ALIASES_URL = "https://danbooru.donmai.us/tag_aliases.json"
 CACHE_TTL_SECONDS = 30 * 86400
+SQLITE_IN_CHUNK_SIZE = 500
+ALIAS_BATCH_SIZE = 80
 
 SCORE_UNDERSCORE_RE = re.compile(r"^score_\d+(_up)?$")
-ALWAYS_MULTI_PEOPLE = {
-    "2girls", "3girls", "4girls", "5girls", "6+girls", "multiple girls",
-    "2boys", "3boys", "4boys", "5boys", "6+boys", "multiple boys",
-    "hetero", "yuri", "yaoi", "bisexual", "group sex", "threesome",
-    "ffm threesome", "mmf threesome", "orgy",
-}
-
-
-def _is_multi_person(token_set: set[str], rules: dict[str, Any]) -> bool:
-    exemptions = rules.get("slots", {}).get("conflict_exemptions", {})
-    multi_set = set(exemptions.get("multi_person_tokens", [])) | ALWAYS_MULTI_PEOPLE
-    if token_set & multi_set:
-        return True
-    if (
-        ("1girl" in token_set and "1boy" in token_set)
-        or ("1girl" in token_set and "1other" in token_set)
-        or ("1boy" in token_set and "1other" in token_set)
-    ):
-        return True
-    return False
-
-
-def _is_banned(tok: str, rules: dict[str, Any]) -> bool:
-    banned = rules.get("banned", {})
-    banned_all = set(banned.get("banned_all", []))
-    score_res = banned.get("score_year_re", [])
-    low = tok.strip().lower()
-    if low in banned_all or common.to_danbooru_key(low) in banned_all:
-        return True
-    for rx in score_res:
-        if isinstance(rx, str):
-            if re.match(rx, low):
-                return True
-        elif rx.match(low):
-            return True
-    return False
 
 
 def _load_watermark_ledger(path: Path | None, rules: dict[str, Any]) -> dict[str, bool]:
@@ -73,25 +39,13 @@ def _load_watermark_ledger(path: Path | None, rules: dict[str, Any]) -> dict[str
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         return {}
-    wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", ["watermark", "signature", "logo"]))
     ledger: dict[str, bool] = {}
     for stem, val in data.items():
         if stem.startswith("_"):
             continue
-        if isinstance(val, bool):
-            ledger[stem] = val
-        elif isinstance(val, list):
-            ledger[stem] = bool(val)
-        elif isinstance(val, dict):
-            if "watermark_present" in val:
-                ledger[stem] = bool(val["watermark_present"])
-            elif "has_watermark" in val:
-                ledger[stem] = bool(val["has_watermark"])
-            elif isinstance(val.get("watermark"), dict) and "present" in val["watermark"]:
-                ledger[stem] = bool(val["watermark"]["present"])
-            elif "slots" in val and isinstance(val["slots"], dict):
-                all_toks = {t for toks in val["slots"].values() for t in toks}
-                ledger[stem] = bool(all_toks & wm_tokens)
+        present = common.extract_watermark_present(val, rules)
+        if present is not None:
+            ledger[stem] = present
     return ledger
 
 
@@ -99,19 +53,20 @@ def _check_conflicts(tokens: list[str], rules: dict[str, Any]) -> list[str]:
     """Check hair_color, eye_color, hair_length conflict groups with the 3 mandatory exemptions."""
     tok_set = set(tokens)
     slots_cfg = rules.get("slots", {})
+    pre = rules.get("_sets", {})
     conflict_groups: dict[str, list[str]] = slots_cfg.get("conflict_groups", {})
     exemptions: dict[str, list[str]] = slots_cfg.get("conflict_exemptions", {})
-    neg_keep = set(rules.get("neg_keep", []))
+    neg_keep = rules.get("neg_keep", set())
 
     # Exemption (a): skip on multi-person images
-    if _is_multi_person(tok_set, rules):
+    if common.is_multi_person(tok_set, rules):
         return []
 
-    hair_exempt = set(exemptions.get(
+    hair_exempt = pre.get("hair_color_exempt_tokens") or set(exemptions.get(
         "hair_color_exempt_tokens",
         ["multicolored hair", "two-tone hair", "gradient hair", "colored inner hair", "streaked hair"],
     ))
-    eye_exempt = set(exemptions.get(
+    eye_exempt = pre.get("eye_color_exempt_tokens") or set(exemptions.get(
         "eye_color_exempt_tokens",
         ["heterochromia", "gradient eyes", "multicolored eyes"],
     ))
@@ -140,18 +95,19 @@ def validate_offline(
     min_tags: int,
     max_tags: int,
     watermark_ledger_path: Path | None = None,
+    valid_dict: set[str] | None = None,
 ) -> tuple[dict[str, list[Any]], dict[str, list[Any]], list[int], collections.Counter[str]]:
-    """Run Gate 1 offline checks on all .txt captions in captions_dir."""
+    """Run Gate 1 offline checks on all .txt captions in captions_dir (recursive)."""
     errors: dict[str, list[Any]] = collections.defaultdict(list)
     warnings: dict[str, list[Any]] = collections.defaultdict(list)
     counts: list[int] = []
     token_freq: collections.Counter[str] = collections.Counter()
 
-    txt_files = sorted(captions_dir.glob("*.txt"))
+    txt_files = common.collect_caption_files(captions_dir, recursive=True)
     got_stems = {p.stem for p in txt_files}
 
     if dataset_dir and dataset_dir.is_dir():
-        expect_stems = {p.stem for p in common.iter_images(dataset_dir, recursive=True)}
+        expect_stems = {p.stem for p in common.collect_dataset_images(dataset_dir, recursive=True)}
         missing = sorted(expect_stems - got_stems)
         extra = sorted(got_stems - expect_stems)
         if missing:
@@ -160,7 +116,8 @@ def validate_offline(
             errors["orphan_captions"].extend(extra)
 
     ledger = _load_watermark_ledger(watermark_ledger_path, rules)
-    wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", [
+    pre = rules.get("_sets", {})
+    wm_tokens = pre.get("watermark_tokens") or set(rules.get("slots", {}).get("watermark_tokens", [
         "watermark", "blue watermark", "red watermark", "signature",
         "artist name", "logo",
     ]))
@@ -194,7 +151,8 @@ def validate_offline(
             continue
         if stripped.startswith(","):
             errors["leading_comma"].append(stem)
-        if stripped.endswith((".", ",", ";", ":")):
+        last_frag = stripped.rsplit(",", 1)[-1].strip()
+        if stripped.endswith((".", ",", ";", ":")) and not common.is_kaomoji(last_frag):
             errors["trailing_punctuation"].append(stem)
         if stripped != stripped.lower():
             errors["uppercase"].append(stem)
@@ -203,7 +161,7 @@ def validate_offline(
 
         tokens = [t.strip() for t in stripped.split(",") if t.strip()]
 
-        # Trigger check (including whitespace guard: `@foo bar` splits into two triggers)
+        # Trigger check (including whitespace guard & bare trigger support without '@')
         first_tok = tokens[0] if tokens else ""
         if (trigger_low and any(ch.isspace() for ch in trigger_low)) or (
             first_tok.startswith("@") and any(ch.isspace() for ch in first_tok)
@@ -213,14 +171,15 @@ def validate_offline(
             if not tokens or tokens[0] != trigger_low:
                 errors["trigger_not_first"].append({"stem": stem, "first": tokens[0] if tokens else None})
             at_indices = [i for i, t in enumerate(tokens) if "@" in t]
-            if at_indices != [0]:
+            expected_at = [0] if trigger_low.startswith("@") else []
+            if at_indices != expected_at:
                 errors["stray_at_symbol"].append({"stem": stem, "indices": at_indices})
         else:
             at_indices = [i for i, t in enumerate(tokens) if "@" in t and i != 0]
             if at_indices:
                 errors["stray_at_symbol"].append({"stem": stem, "indices": at_indices})
 
-        # Body tokens strictly exclude leading @trigger
+        # Body tokens strictly exclude leading trigger
         if tokens and ((trigger_low and tokens[0] == trigger_low) or (not trigger_low and tokens[0].startswith("@"))):
             body_tokens = tokens[1:]
         else:
@@ -229,7 +188,7 @@ def validate_offline(
         # Space-form check (score_* exception)
         underscore_toks = [
             t for t in body_tokens
-            if "_" in t and not SCORE_UNDERSCORE_RE.match(t)
+            if "_" in t and not SCORE_UNDERSCORE_RE.match(t) and not common.is_kaomoji(t)
         ]
         if underscore_toks:
             errors["underscore_form"].append({"stem": stem, "tokens": underscore_toks})
@@ -239,7 +198,7 @@ def validate_offline(
         if dups:
             errors["duplicate_tokens"].append({"stem": stem, "tokens": dups})
 
-        # Tag count strictly excluding @trigger
+        # Tag count strictly excluding leading trigger
         tag_count = len(body_tokens)
         counts.append(tag_count)
         if tag_count < min_tags:
@@ -248,11 +207,11 @@ def validate_offline(
             warnings["over_max_tags"].append({"stem": stem, "count": tag_count})
 
         # BANNED & invalid negatives
-        banned_hits = sorted({t for t in body_tokens if _is_banned(t, rules)})
+        banned_hits = sorted({t for t in body_tokens if common.is_banned(t, rules)})
         if banned_hits:
             errors["banned_tokens"].append({"stem": stem, "tokens": banned_hits})
 
-        neg_hits = sorted({t for t in body_tokens if common.is_negative_token(t, rules)})
+        neg_hits = sorted({t for t in body_tokens if common.is_negative_token(t, rules, valid_dict)})
         if neg_hits:
             errors["invalid_negative_tokens"].append({"stem": stem, "tokens": neg_hits})
 
@@ -260,7 +219,7 @@ def validate_offline(
         tok_set = set(body_tokens)
         if "solo" in tok_set and "solo focus" in tok_set:
             errors["people_contradiction"].append({"stem": stem, "detail": "solo + solo focus"})
-        elif "solo" in tok_set and _is_multi_person(tok_set, rules):
+        elif "solo" in tok_set and common.is_multi_person(tok_set, rules):
             errors["people_contradiction"].append({"stem": stem, "detail": "solo + multi-person token"})
 
         # Conflict groups with 3 exemptions
@@ -286,7 +245,7 @@ def validate_offline(
 
 
 class DanbooruTagCache:
-    """Persistent SQLite cache for Danbooru tag lookups."""
+    """Persistent SQLite cache for Danbooru tag and alias lookups."""
 
     def __init__(self, path: Path | None, ttl_seconds: int = CACHE_TTL_SECONDS) -> None:
         self.path = path
@@ -304,6 +263,12 @@ class DanbooruTagCache:
                     "reason TEXT, "
                     "checked_at REAL NOT NULL)"
                 )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS danbooru_aliases ("
+                    "antecedent TEXT PRIMARY KEY, "
+                    "consequent TEXT NOT NULL, "
+                    "checked_at REAL NOT NULL)"
+                )
 
     def get_many(self, keys: list[str]) -> dict[str, dict[str, Any]]:
         if self.path is None or not keys:
@@ -311,22 +276,24 @@ class DanbooruTagCache:
         now = time.time()
         found: dict[str, dict[str, Any]] = {}
         with sqlite3.connect(self.path) as conn:
-            placeholders = ",".join("?" for _ in keys)
-            rows = conn.execute(
-                f"SELECT name, status, post_count, is_deprecated, category, reason, checked_at "
-                f"FROM danbooru_tags WHERE name IN ({placeholders})",
-                keys,
-            ).fetchall()
-        for name, status, pc, dep, cat, reason, checked_at in rows:
-            if status in ("VALID", "INVALID") and (now - checked_at) < self.ttl:
-                found[name] = {
-                    "status": status,
-                    "post_count": pc,
-                    "is_deprecated": bool(dep),
-                    "category": cat,
-                    "reason": reason or "",
-                    "from_cache": True,
-                }
+            for i in range(0, len(keys), SQLITE_IN_CHUNK_SIZE):
+                chunk = keys[i : i + SQLITE_IN_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT name, status, post_count, is_deprecated, category, reason, checked_at "
+                    f"FROM danbooru_tags WHERE name IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for name, status, pc, dep, cat, reason, checked_at in rows:
+                    if status in ("VALID", "INVALID") and (now - checked_at) < self.ttl:
+                        found[name] = {
+                            "status": status,
+                            "post_count": pc,
+                            "is_deprecated": bool(dep),
+                            "category": cat,
+                            "reason": reason or "",
+                            "from_cache": True,
+                        }
         return found
 
     def put_many(self, records: dict[str, dict[str, Any]]) -> None:
@@ -356,6 +323,37 @@ class DanbooruTagCache:
                 rows,
             )
 
+    def get_aliases_many(self, keys: list[str]) -> dict[str, str | None]:
+        if self.path is None or not keys:
+            return {}
+        now = time.time()
+        found: dict[str, str | None] = {}
+        with sqlite3.connect(self.path) as conn:
+            for i in range(0, len(keys), SQLITE_IN_CHUNK_SIZE):
+                chunk = keys[i : i + SQLITE_IN_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT antecedent, consequent, checked_at "
+                    f"FROM danbooru_aliases WHERE antecedent IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for ant, cons, checked_at in rows:
+                    if (now - checked_at) < self.ttl:
+                        found[ant] = cons or None
+        return found
+
+    def put_aliases_many(self, mapping: dict[str, str | None]) -> None:
+        if self.path is None or not mapping:
+            return
+        now = time.time()
+        rows = [(ant, cons or "", now) for ant, cons in mapping.items()]
+        with sqlite3.connect(self.path) as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO danbooru_aliases (antecedent, consequent, checked_at) "
+                "VALUES (?, ?, ?)",
+                rows,
+            )
+
 
 def _resolve_auth(auth_arg: str | None) -> tuple[str, str] | None:
     if auth_arg and ":" in auth_arg:
@@ -378,14 +376,22 @@ def validate_online(
     use_curl: bool,
     auth: tuple[str, str] | None,
     suggest_aliases: bool,
+    roster_chars: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run Gate 2 online 3-state validation (VALID / INVALID / UNVERIFIED)."""
-    whitelist = set(rules.get("whitelist", []))
-    # Skip @trigger, escaped-paren character tags, and whitelist descriptors
-    to_check = sorted(
-        t for t in unique_tokens
-        if not t.startswith("@") and r"\(" not in t and t not in whitelist
-    )
+    whitelist = rules.get("whitelist", set())
+    roster_norm = {common.norm_key(c) for c in (roster_chars or set()) if str(c).strip()}
+    skipped_roster_chars: list[str] = []
+    to_check: list[str] = []
+
+    for t in sorted(unique_tokens):
+        if t.startswith("@") or r"\(" in t or t in whitelist:
+            continue
+        if common.norm_key(t) in roster_norm or t.lower() in roster_norm:
+            skipped_roster_chars.append(t)
+            continue
+        to_check.append(t)
+
     key_to_tags: dict[str, list[str]] = collections.defaultdict(list)
     for tok in to_check:
         key_to_tags[common.to_danbooru_key(tok)].append(tok)
@@ -477,33 +483,59 @@ def validate_online(
         for tok in toks:
             tag_results[tok] = dict(res, danbooru_key=key)
 
-    # Alias suggestions for INVALID tags
+    # Batched & cached alias suggestions for INVALID tags
     alias_suggestions: dict[str, dict[str, Any]] = {}
     if suggest_aliases:
         semantic_traps = rules.get("vision_fix", {}).get("semantic_traps", {})
         invalid_tags = [t for t, r in sorted(tag_results.items()) if r["status"] == "INVALID"]
-        for tok in invalid_tags:
-            key = common.to_danbooru_key(tok)
-            trap_info = semantic_traps.get(tok) or semantic_traps.get(key)
-            consequent: str | None = None
+        invalid_keys = sorted({common.to_danbooru_key(t) for t in invalid_tags})
+        alias_map = cache.get_aliases_many(invalid_keys)
+        uncached_alias_keys = [k for k in invalid_keys if k not in alias_map]
+        alias_chunk_size = max(1, min(batch_size, ALIAS_BATCH_SIZE))
+
+        for i in range(0, len(uncached_alias_keys), alias_chunk_size):
+            chunk = uncached_alias_keys[i : i + alias_chunk_size]
+            if len(chunk) == 1:
+                params = {
+                    "search[antecedent_name]": chunk[0],
+                    "search[status]": "active",
+                    "only": "antecedent_name,consequent_name",
+                }
+            else:
+                params = {
+                    "search[antecedent_name_comma]": ",".join(chunk),
+                    "search[status]": "active",
+                    "limit": len(chunk) * 2,
+                    "only": "antecedent_name,consequent_name",
+                }
+            fetched: dict[str, str | None] = {}
             try:
                 aliases = common.http_get_json(
                     DANBOORU_ALIASES_URL,
-                    params={"search[antecedent_name]": key, "search[status]": "active"},
+                    params=params,
                     proxy=proxy,
                     auth=auth,
                     use_curl=use_curl,
                 )
                 if isinstance(aliases, list):
+                    by_ant: dict[str, str] = {}
                     for a in aliases:
-                        if isinstance(a, dict) and a.get("consequent_name"):
-                            consequent = str(a["consequent_name"]).replace("_", " ")
-                            break
+                        if isinstance(a, dict) and a.get("antecedent_name") and a.get("consequent_name"):
+                            ant = str(a["antecedent_name"]).strip().lower()
+                            by_ant.setdefault(ant, str(a["consequent_name"]).replace("_", " "))
+                    for k in chunk:
+                        fetched[k] = by_ant.get(k)
+                    cache.put_aliases_many(fetched)
             except Exception:  # noqa: BLE001
-                consequent = None
+                for k in chunk:
+                    fetched[k] = None
+            alias_map.update(fetched)
 
+        for tok in invalid_tags:
+            key = common.to_danbooru_key(tok)
+            trap_info = semantic_traps.get(tok) or semantic_traps.get(key)
             suggestion: dict[str, Any] = {
-                "consequent": consequent,
+                "consequent": alias_map.get(key),
                 "semantic_trap": bool(trap_info),
             }
             if trap_info:
@@ -514,6 +546,7 @@ def validate_online(
         "results": tag_results,
         "alias_suggestions": alias_suggestions,
         "batch_errors": batch_errors,
+        "skipped_roster_chars": skipped_roster_chars,
     }
 
 
@@ -523,11 +556,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--captions-dir", type=Path, required=True, help="Directory of .txt captions to validate")
     ap.add_argument("--dataset", type=Path, default=None, help="Dataset images directory (for 1:1 pairing)")
-    ap.add_argument("--trigger", type=str, default=None, help="Expected leading @trigger")
+    ap.add_argument("--trigger", type=str, default=None, help="Expected leading trigger token")
     ap.add_argument("--rules-dir", type=Path, default=None, help="Optional custom rules directory")
     ap.add_argument("--extra-rules", type=Path, default=None, help="Optional extra rules JSON file")
-    ap.add_argument("--min-tags", type=int, default=20, help="Minimum tags excluding @trigger (default: 20)")
-    ap.add_argument("--max-tags", type=int, default=45, help="Maximum tags excluding @trigger (default: 45)")
+    ap.add_argument("--valid-dict", type=Path, default=None, help="Optional offline Danbooru dictionary path")
+    ap.add_argument("--char-roster", type=Path, default=None, help="Optional confirmed char_roster.json for Gate 2 exemption")
+    ap.add_argument("--min-tags", type=int, default=20, help="Minimum tags excluding trigger (default: 20)")
+    ap.add_argument("--max-tags", type=int, default=45, help="Maximum tags excluding trigger (default: 45)")
     ap.add_argument("--watermark-ledger", type=Path, default=None, help="Optional watermark ledger/supplement JSON")
     ap.add_argument("--online", action="store_true", help="Enable Gate 2 Danbooru online 3-state validation")
     ap.add_argument("--cache", type=Path, default=None, help="Persistent SQLite cache path for Danbooru tags")
@@ -544,6 +579,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     rules = common.load_rules(rules_dir=args.rules_dir, extra_rules_path=args.extra_rules)
+    valid_dict = common.load_valid_dict(args.valid_dict)
+    _, roster_chars = common.load_char_roster(args.char_roster, confirmed_only=True)
 
     errors, warnings, counts, token_freq = validate_offline(
         args.captions_dir,
@@ -553,9 +590,15 @@ def main(argv: list[str] | None = None) -> int:
         min_tags=args.min_tags,
         max_tags=args.max_tags,
         watermark_ledger_path=args.watermark_ledger,
+        valid_dict=valid_dict,
     )
 
-    online_data: dict[str, Any] = {"results": {}, "alias_suggestions": {}, "batch_errors": []}
+    online_data: dict[str, Any] = {
+        "results": {},
+        "alias_suggestions": {},
+        "batch_errors": [],
+        "skipped_roster_chars": [],
+    }
     if args.online:
         online_data = validate_online(
             set(token_freq.keys()),
@@ -566,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
             use_curl=args.use_curl,
             auth=_resolve_auth(args.auth),
             suggest_aliases=args.suggest_aliases,
+            roster_chars=roster_chars,
         )
 
     online_results = online_data["results"]
@@ -590,6 +634,7 @@ def main(argv: list[str] | None = None) -> int:
             "online_valid": n_valid,
             "online_invalid": n_invalid,
             "online_unverified": n_unverified,
+            "online_skipped_roster_chars": len(online_data.get("skipped_roster_chars", [])),
         },
         "errors": errors,
         "warnings": warnings,

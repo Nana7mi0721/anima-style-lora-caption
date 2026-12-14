@@ -10,7 +10,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import iter_images  # noqa: E402
+from common import collect_dataset_images  # noqa: E402
 
 Image.MAX_IMAGE_PIXELS = None
 
@@ -71,7 +71,7 @@ def run_make_thumbs(
         raise FileNotFoundError(f"Source directory not found: {src}")
     dst.mkdir(parents=True, exist_ok=True)
 
-    images = iter_images(src, recursive=recursive)
+    images = collect_dataset_images(src, recursive=recursive)
     if limit > 0:
         images = images[:limit]
 

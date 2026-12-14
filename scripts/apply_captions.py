@@ -23,9 +23,22 @@ except ImportError:
 META_EXTS = {".json", ".csv"}
 
 
-def _check_validation_gate(report_path: Path | None, force_unverified: bool) -> list[str]:
+def _check_validation_gate(
+    report_path: Path | None,
+    force_unverified: bool,
+    *,
+    require_report: bool = False,
+    skip_gate: bool = False,
+) -> list[str]:
     """Return list of blocking reasons from validation_report JSON."""
+    if skip_gate:
+        return []
     if report_path is None:
+        if require_report:
+            return [
+                "--apply requires --validation-report "
+                "(run validate_captions.py first, or pass --skip-validation-gate to override)"
+            ]
         return []
     if not report_path.exists():
         return [f"Validation report not found: {report_path}"]
@@ -44,18 +57,57 @@ def _check_validation_gate(report_path: Path | None, force_unverified: bool) -> 
     return blocks
 
 
+def _preflight_staged(
+    pairs: list[tuple[Path, Path]],
+    trigger: str | None,
+) -> tuple[list[tuple[Path, str]], list[str]]:
+    """Pre-read and validate EVERY staged caption before modifying any dataset file."""
+    prepared: list[tuple[Path, str]] = []
+    failures: list[str] = []
+    trigger_low = trigger.strip().lower() if trigger else None
+
+    for img, staged in pairs:
+        raw = staged.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            failures.append(f"{staged.name}: invalid UTF-8 ({exc})")
+            continue
+        content = text.rstrip("\r\n")
+        if not content.strip():
+            failures.append(f"{staged.name}: empty staged caption")
+            continue
+        if "\n" in content or "\r" in content:
+            failures.append(f"{staged.name}: multiline content")
+            continue
+        if trigger_low:
+            first = content.split(",", 1)[0].strip().lower()
+            if first != trigger_low:
+                failures.append(f"{staged.name}: first token {first!r} != {trigger_low!r}")
+                continue
+        prepared.append((img, content))
+
+    return prepared, failures
+
+
 def _snapshot_backup(dataset_dir: Path, backup_root: Path) -> tuple[Path, int]:
-    """Snapshot all existing .txt drafts (exact bytes) and metadata files into timestamped dir."""
+    """Snapshot all existing .txt drafts (exact bytes) and metadata files into unique timestamped dir."""
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    dest_dir = backup_root / f"{dataset_dir.name}_{stamp}"
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    base_name = f"{dataset_dir.name}_{stamp}"
+    dest_dir = backup_root / base_name
+    suffix = 1
+    while dest_dir.exists():
+        dest_dir = backup_root / f"{base_name}_{suffix}"
+        suffix += 1
+    dest_dir.mkdir(parents=True, exist_ok=False)
     backup_resolved = backup_root.resolve()
 
     copied = 0
     for path in sorted(dataset_dir.rglob("*")):
         if not path.is_file():
             continue
-        # Avoid recursing into backup_root if located inside dataset_dir
         try:
             path.resolve().relative_to(backup_resolved)
             continue
@@ -90,7 +142,7 @@ def _post_write_verify(written_paths: list[Path], trigger: str | None) -> list[s
             failures.append(f"{path.name}: multiline content")
             continue
         if trigger_low:
-            first = text.split(",", 1)[0].strip()
+            first = text.split(",", 1)[0].strip().lower()
             if first != trigger_low:
                 failures.append(f"{path.name}: first token {first!r} != {trigger_low!r}")
     return failures
@@ -100,14 +152,9 @@ def _collect_characters(
     char_roster_path: Path | None,
     written_texts: list[str],
 ) -> list[str]:
-    if char_roster_path and char_roster_path.exists():
-        roster = json.loads(char_roster_path.read_text(encoding="utf-8"))
-        if isinstance(roster, dict):
-            chars = []
-            for info in roster.values():
-                if isinstance(info, dict) and info.get("anima_tag"):
-                    chars.append(str(info["anima_tag"]))
-            return sorted(set(chars))
+    _, char_tags = common.load_char_roster(char_roster_path)
+    if char_tags:
+        return sorted(char_tags)
     found: set[str] = set()
     for text in written_texts:
         for tok in text.split(","):
@@ -136,13 +183,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-summary", type=Path, default=Path("caption_summary.json"), help="Output caption_summary.json path")
     ap.add_argument("--apply", action="store_true", help="Actually write back to dataset (dry-run by default)")
     ap.add_argument("--force-unverified", action="store_true", help="Allow writeback when online_unverified > 0")
+    ap.add_argument("--skip-validation-gate", action="store_true", help="Explicitly bypass --validation-report gate on --apply")
     return ap
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
-    blocks = _check_validation_gate(args.validation_report, args.force_unverified)
+    blocks = _check_validation_gate(
+        args.validation_report,
+        args.force_unverified,
+        require_report=args.apply,
+        skip_gate=args.skip_validation_gate,
+    )
     if blocks:
         for b in blocks:
             print(f"BLOCKED: {b}", file=sys.stderr)
@@ -155,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: staged directory not found: {args.staged_dir}", file=sys.stderr)
         return 2
 
-    images = common.iter_images(args.dataset, recursive=True)
+    images = common.collect_dataset_images(args.dataset, recursive=True)
     pairs: list[tuple[Path, Path]] = []
     missing_staged: list[str] = []
     for img in images:
@@ -172,12 +225,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    prepared, preflight_failures = _preflight_staged(pairs, args.trigger)
+    if preflight_failures:
+        for f in preflight_failures:
+            print(f"PREFLIGHT FAILED: {f}", file=sys.stderr)
+        return 1
+
     backup_root = args.backup_dir or (args.dataset.parent / "_backup")
 
     if not args.apply:
         print(
             f"[DRY-RUN] Would snapshot existing drafts/metadata under {args.dataset} -> {backup_root}, "
-            f"then write {len(pairs)} staged captions to dataset siblings. Pass --apply to execute."
+            f"then write {len(prepared)} staged captions to dataset siblings. Pass --apply to execute."
         )
         return 0
 
@@ -189,8 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     tag_counts: list[int] = []
     trigger_low = args.trigger.strip().lower() if args.trigger else None
 
-    for img, staged in pairs:
-        content = staged.read_text(encoding="utf-8-sig").rstrip("\r\n")
+    for img, content in prepared:
         dest = img.with_suffix(".txt")
         common.atomic_write_text(dest, content)
         written_paths.append(dest)
