@@ -90,9 +90,8 @@ def _load_watermark_ledger(path: Path | None, rules: dict[str, Any]) -> dict[str
             elif isinstance(val.get("watermark"), dict) and "present" in val["watermark"]:
                 ledger[stem] = bool(val["watermark"]["present"])
             elif "slots" in val and isinstance(val["slots"], dict):
-                s7 = val["slots"].get("7", [])
                 all_toks = {t for toks in val["slots"].values() for t in toks}
-                ledger[stem] = bool(s7) or bool(all_toks & wm_tokens)
+                ledger[stem] = bool(all_toks & wm_tokens)
     return ledger
 
 
@@ -163,7 +162,7 @@ def validate_offline(
     ledger = _load_watermark_ledger(watermark_ledger_path, rules)
     wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", [
         "watermark", "blue watermark", "red watermark", "signature",
-        "artist name", "logo", "speech bubble", "sound effects",
+        "artist name", "logo",
     ]))
     trigger_low = trigger.strip().lower() if trigger else None
 
@@ -204,7 +203,12 @@ def validate_offline(
 
         tokens = [t.strip() for t in stripped.split(",") if t.strip()]
 
-        # Trigger check
+        # Trigger check (including whitespace guard: `@foo bar` splits into two triggers)
+        first_tok = tokens[0] if tokens else ""
+        if (trigger_low and any(ch.isspace() for ch in trigger_low)) or (
+            first_tok.startswith("@") and any(ch.isspace() for ch in first_tok)
+        ):
+            errors["trigger_has_space"].append({"stem": stem, "trigger": first_tok or trigger_low})
         if trigger_low:
             if not tokens or tokens[0] != trigger_low:
                 errors["trigger_not_first"].append({"stem": stem, "first": tokens[0] if tokens else None})

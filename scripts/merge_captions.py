@@ -362,9 +362,9 @@ def _has_watermark_evidence(
         return bool(wm_obj["present"])
     wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", []))
     slot7 = sup_rec.get("slots", {}).get("7", [])
-    if slot7:
+    if any(t in wm_tokens for t in slot7):
         return True
-    # Supplement exists and slot 7 is empty -> no watermark/text evidence
+    # Supplement exists and has no creator watermark token -> watermark not present
     all_sup_toks = [t for toks in sup_rec.get("slots", {}).values() for t in toks]
     if any(t in wm_tokens for t in all_sup_toks):
         return True
@@ -647,10 +647,12 @@ def merge_single_image(
     if buckets["1"]:
         buckets["1"] = _reconcile_people(buckets["1"], rules)
 
-    # Watermark ledger consistency: omit slot 7 if image has no watermark/text evidence
+    # Watermark ledger consistency: remove only creator watermark marks when watermark is absent,
+    # NEVER delete real scene-text elements like `speech bubble` / `sound effects` (mikaze #3).
+    wm_tokens = set(rules.get("slots", {}).get("watermark_tokens", []))
     wm_evidence = _has_watermark_evidence(sup_rec, per_rec, rules)
     if wm_evidence is False:
-        buckets["7"] = []
+        buckets["7"] = [t for t in buckets["7"] if t not in wm_tokens]
 
     # Parent folding & generic head drop
     buckets, folded = _apply_parent_folding(buckets, rules)

@@ -77,9 +77,9 @@ _USER_AGENT = "anima-style-lora-caption/1.0"
 
 
 def norm_key(tag: str) -> str:
-    """Normalize a tag to lowercase single-spaced form, keeping score_N(_up) underscores."""
+    """Normalize a tag to lowercase single-spaced form, keeping score_N(_up) & @trigger underscores."""
     s = re.sub(r"\s+", " ", str(tag).strip().lower())
-    if _SCORE_RE.fullmatch(s):
+    if s.startswith("@") or _SCORE_RE.fullmatch(s):
         return s
     return re.sub(r"\s+", " ", s.replace("_", " ")).strip()
 
@@ -412,7 +412,8 @@ def infer_slot(
         return "1"
 
     watermark_tokens = set(slots_cfg.get("watermark_tokens", []))
-    if t in watermark_tokens:
+    scene_text_tokens = set(slots_cfg.get("scene_text_tokens", []))
+    if t in watermark_tokens or t in scene_text_tokens:
         return "7"
 
     composition_tokens = set(slots_cfg.get("composition_tokens", []))

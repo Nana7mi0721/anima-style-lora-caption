@@ -184,7 +184,7 @@ def _is_registered(
     if token in rules.get("whitelist", set()) or token in rules.get("neg_keep", set()):
         return True
     slots_cfg = rules.get("slots", {})
-    for key in ("slot1_people", "pose_tokens", "composition_tokens", "watermark_tokens", "protected_tokens"):
+    for key in ("slot1_people", "pose_tokens", "composition_tokens", "watermark_tokens", "scene_text_tokens", "protected_tokens"):
         if token in slots_cfg.get(key, []):
             return True
     vfix = rules.get("vision_fix", {})

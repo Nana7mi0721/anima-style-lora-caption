@@ -210,7 +210,9 @@
     "red watermark",
     "signature",
     "artist name",
-    "logo",
+    "logo"
+  ],
+  "scene_text_tokens": [
     "speech bubble",
     "thought bubble",
     "sound effects"

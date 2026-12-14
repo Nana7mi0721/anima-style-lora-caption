@@ -772,6 +772,64 @@ class TestApplyCaptionsAndEndToEnd(unittest.TestCase):
             self.assertFalse(written.endswith(b"\n"))
             self.assertTrue(written.decode("utf-8").startswith("@myart, "))
 
+    def test_14_scene_text_decoupling_onomatopoeia_and_trigger_space(self) -> None:
+        rules = common.load_rules()
+        # 1) onomatopoeia normalizes to sound effects & both map to slot 7
+        self.assertEqual(common.normalize_token("onomatopoeia", rules), ["sound effects"])
+        self.assertEqual(common.infer_slot("speech bubble", rules), "7")
+        self.assertEqual(common.infer_slot("sound effects", rules), "7")
+        self.assertNotIn("speech bubble", rules["slots"]["watermark_tokens"])
+        self.assertNotIn("sound effects", rules["slots"]["watermark_tokens"])
+        self.assertIn("speech bubble", rules["slots"]["scene_text_tokens"])
+        self.assertIn("sound effects", rules["slots"]["scene_text_tokens"])
+
+        # 2) watermark_present=False drops watermark/signature but preserves speech bubble & sound effects
+        cap, _ = merge_captions.merge_single_image(
+            "0001",
+            mode="three-source",
+            trigger="@myart",
+            target_type="style",
+            rules=rules,
+            tag_table={},
+            tag_table_slots={},
+            char_roster={},
+            char_tags=set(),
+            per_rec={
+                "watermark_present": False,
+                "tags": ["1girl", "solo", "watermark", "signature", "speech_bubble", "onomatopoeia"],
+            },
+            sup_rec={"slots": {"7": ["speech bubble", "sound effects"]}},
+            draft_text=None,
+            override=None,
+            max_tags=45,
+            trim_mode="report",
+        )
+        self.assertIn("speech bubble", cap)
+        self.assertIn("sound effects", cap)
+        self.assertNotIn("watermark", cap)
+        self.assertNotIn("signature", cap)
+
+        # 3) validate_offline flags trigger with spaces as hard error, and does not mismatch scene_text with watermark ledger
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            (cdir / "0001.txt").write_text(
+                "@mignon doujin, 1girl, solo, speech bubble, sound effects",
+                encoding="utf-8",
+            )
+            ledger_path = cdir / "ledger.json"
+            ledger_path.write_text(json.dumps({"0001": False}), encoding="utf-8")
+            errs, _warns, _counts, _freq = validate_captions.validate_offline(
+                cdir,
+                dataset_dir=None,
+                trigger="@mignon doujin",
+                rules=rules,
+                min_tags=1,
+                max_tags=45,
+                watermark_ledger_path=ledger_path,
+            )
+            self.assertIn("trigger_has_space", errs)
+            self.assertNotIn("watermark_mismatch", errs)
+
 
 if __name__ == "__main__":
     unittest.main()
